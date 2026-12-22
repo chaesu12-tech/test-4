@@ -1,9 +1,9 @@
-const CACHE_NAME = 'ai-control-tower-v4';
+const CACHE_NAME = 'ai-control-tower-v5';
 const APP_SHELL = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
+  './styles.css?v=5',
+  './app.js?v=5',
   './manifest.webmanifest',
   './icons/icon.svg'
 ];
@@ -40,8 +40,12 @@ self.addEventListener('fetch', (event) => {
 
   // Network-first for same-origin app shell so updates deploy cleanly on GitHub Pages
   if (url.origin === self.location.origin) {
+    const networkFetch = request.mode === 'navigate'
+      ? fetch(request, { cache: 'no-cache' })
+      : fetch(request);
+
     event.respondWith(
-      fetch(request)
+      networkFetch
         .then((response) => {
           if (response && response.status === 200) {
             const copy = response.clone();

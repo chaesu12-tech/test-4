@@ -22,13 +22,13 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" />
 
   <!-- Styles -->
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 
   <!-- Libraries: Lucide Icons, Marked (Markdown), DOMPurify -->
   <script defer src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
-  <script defer src="./app.js"></script>
+  <script defer src="./app.js?v=5"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -48,6 +48,19 @@
         <div class="mission-bar__utilities">
           <button
             type="button"
+            id="history-btn"
+            class="btn btn--surface btn--sm"
+            aria-haspopup="dialog"
+            aria-controls="history-modal"
+            title="저장된 프로젝트 히스토리 전환 및 직전 작업 복구"
+          >
+            <i data-lucide="archive"></i>
+            <span>보관함</span>
+            <span id="history-count-badge" class="model-tag">0</span>
+          </button>
+
+          <button
+            type="button"
             id="api-settings-btn"
             class="btn btn--surface btn--sm"
             aria-haspopup="dialog"
@@ -63,7 +76,7 @@
             type="button"
             id="reset-project-btn"
             class="btn btn--ghost btn--sm"
-            title="현재 회의록과 외부 카드 결과를 모두 초기화합니다"
+            title="현재 작업을 보관함에 자동 백업한 뒤 새 프로젝트로 초기화합니다"
           >
             <i data-lucide="rotate-ccw"></i>
             <span>새 프로젝트 초기화</span>
@@ -708,6 +721,35 @@
           />
         </div>
 
+        <div class="backup-section">
+          <div class="backup-section__header">
+            <span class="field-label">
+              <i data-lucide="hard-drive-download" class="inline-icon"></i>
+              데이터 백업 및 복원 (JSON)
+            </span>
+            <span id="storage-status-pill" class="pill pill--neutral">IndexedDB 준비 중</span>
+          </div>
+          <p class="field-help">
+            현재 작업·보관함 전체를 JSON 파일로 저장하거나 복원합니다. (보안을 위해 API 키는 제외됩니다)
+          </p>
+          <div class="backup-section__actions">
+            <button type="button" id="export-backup-btn" class="btn btn--surface btn--sm">
+              <i data-lucide="download"></i>
+              <span>백업 내보내기 (JSON)</span>
+            </button>
+            <input
+              type="file"
+              id="import-backup-input"
+              class="sr-only"
+              accept="application/json,.json"
+            />
+            <button type="button" id="import-backup-btn" class="btn btn--surface btn--sm">
+              <i data-lucide="upload"></i>
+              <span>불러오기</span>
+            </button>
+          </div>
+        </div>
+
         <div class="modal-card__footer">
           <button type="button" id="clear-api-key-btn" class="btn btn--ghost btn--sm">키 삭제</button>
           <div class="modal-card__footer-right">
@@ -769,6 +811,47 @@
       </div>
       <div class="lightbox-card__body">
         <img id="lightbox-image" class="lightbox-card__img" src="" alt="확대된 첨부 이미지" />
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달 4: 프로젝트 보관함 (히스토리) -->
+  <div id="history-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
+    <div class="modal-card modal-card--md">
+      <div class="modal-card__header">
+        <div>
+          <h2 id="history-modal-title" class="modal-card__title">프로젝트 보관함</h2>
+          <p class="modal-card__subtitle">최근 작업을 자유롭게 전환하거나 초기화 직전 상태를 바로 복구할 수 있습니다.</p>
+        </div>
+        <div class="modal-card__header-actions">
+          <button type="button" id="history-new-project-btn" class="btn btn--primary btn--xs">
+            <i data-lucide="plus"></i>
+            <span>새 프로젝트</span>
+          </button>
+          <button type="button" class="icon-btn" data-close-modal="history-modal" aria-label="닫기">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+      </div>
+
+      <div class="modal-card__body modal-card__body--scroll history-modal-body">
+        <!-- 직전 초기화 작업 복구 배너 -->
+        <div id="last-reset-banner" class="restore-banner hidden">
+          <div class="restore-banner__info">
+            <div class="restore-banner__title-row">
+              <i data-lucide="history" aria-hidden="true"></i>
+              <strong>직전 초기화 작업 복구 가능</strong>
+            </div>
+            <p id="last-reset-summary" class="restore-banner__desc"></p>
+          </div>
+          <button type="button" id="restore-last-reset-btn" class="btn btn--handoff btn--xs">
+            <i data-lucide="undo-2"></i>
+            <span>직전 작업 복구</span>
+          </button>
+        </div>
+
+        <!-- 저장된 프로젝트 목록 -->
+        <div id="history-list" class="history-list"></div>
       </div>
     </div>
   </div>

@@ -11,8 +11,19 @@
 
   const STORAGE_KEYS = {
     SETTINGS: 'ai_tower_settings_v1',
-    PROJECT: 'ai_tower_project_v1'
+    PROJECT: 'ai_tower_project_v1',
+    PROJECT_BACKUP: 'ai_tower_project_v1_backup',
+    HISTORY: 'ai_tower_history_v1',
+    LAST_RESET: 'ai_tower_last_reset_snapshot_v1',
+    CORRUPT_BACKUP_PREFIX: 'ai_tower_corrupt_backup_'
   };
+
+  const SCHEMA_VERSION = 2;
+  const MAX_HISTORY_ITEMS = 30;
+  const LOCAL_STORAGE_IMAGE_SOFT_LIMIT = 1500000; // ~1.5MB char limit before offloading images to IndexedDB
+  const IDB_NAME = 'ai_tower_db_v1';
+  const IDB_STORE = 'projects';
+  const IDB_LAST_RESET_KEY = '__last_reset_snapshot__';
 
   const PRESET_MODELS = [
     'gemini-2.5-flash',
@@ -173,8 +184,17 @@
     };
   }
 
+  function generateProjectId() {
+    return `proj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
   function createEmptyProject() {
+    const nowIso = new Date().toISOString();
     return {
+      id: generateProjectId(),
+      schemaVersion: SCHEMA_VERSION,
+      createdAt: nowIso,
+      updatedAt: nowIso,
       mission: '',
       missionImages: [],
       turns: 3,
@@ -201,8 +221,104 @@
     lead: '@팀장'
   };
 
+  /* ------------------------------------------------------------------------
+     IndexedDB Storage Layer (Full Projects & Images)
+     ------------------------------------------------------------------------ */
+  const ProjectIDB = (() => {
+    let dbPromise = null;
+
+    function open() {
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') {
+          reject(new Error('IndexedDB unavailable'));
+          return;
+        }
+        try {
+          const req = indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+        } catch (err) {
+          reject(err);
+        }
+      });
+      return dbPromise;
+    }
+
+    async function get(id) {
+      try {
+        const db = await open();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, 'readonly');
+          const req = tx.objectStore(IDB_STORE).get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function put(record) {
+      if (!record || !record.id) return false;
+      try {
+        const db = await open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).put(record);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function del(id) {
+      try {
+        const db = await open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function getAll() {
+      try {
+        const db = await open();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, 'readonly');
+          const req = tx.objectStore(IDB_STORE).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => reject(req.error);
+        });
+      } catch (_) {
+        return [];
+      }
+    }
+
+    return { open, get, put, del, getAll };
+  })();
+
+  const startupNotifications = [];
+  let idbAvailable = false;
   let settings = loadSettings();
   let project = loadProject();
+  let historyList = loadHistoryList();
+  let lastResetSnapshot = loadLastResetSnapshot();
   let isRunningMeeting = false;
   let meetingAbortController = null;
   let isRawReportMode = false;
@@ -216,6 +332,8 @@
      ------------------------------------------------------------------------ */
   const el = {
     // Header
+    historyBtn: document.getElementById('history-btn'),
+    historyCountBadge: document.getElementById('history-count-badge'),
     apiSettingsBtn: document.getElementById('api-settings-btn'),
     apiStatusDot: document.getElementById('api-status-dot'),
     activeModelLabel: document.getElementById('active-model-label'),
@@ -328,7 +446,7 @@
     viewReportBtn: document.getElementById('view-report-btn'),
     synthesizeBtn: document.getElementById('synthesize-btn'),
 
-    // API Settings Modal
+    // API Settings Modal & Backup Controls
     apiModal: document.getElementById('api-modal'),
     apiSettingsForm: document.getElementById('api-settings-form'),
     apiKeyInput: document.getElementById('api-key-input'),
@@ -337,6 +455,10 @@
     customModelGroup: document.getElementById('custom-model-group'),
     customModelInput: document.getElementById('custom-model-input'),
     clearApiKeyBtn: document.getElementById('clear-api-key-btn'),
+    storageStatusPill: document.getElementById('storage-status-pill'),
+    exportBackupBtn: document.getElementById('export-backup-btn'),
+    importBackupInput: document.getElementById('import-backup-input'),
+    importBackupBtn: document.getElementById('import-backup-btn'),
 
     // Report Modal
     reportModal: document.getElementById('report-modal'),
@@ -353,12 +475,187 @@
     lightboxImage: document.getElementById('lightbox-image'),
     lightboxCaption: document.getElementById('lightbox-caption'),
 
+    // History Modal
+    historyModal: document.getElementById('history-modal'),
+    historyNewProjectBtn: document.getElementById('history-new-project-btn'),
+    lastResetBanner: document.getElementById('last-reset-banner'),
+    lastResetSummary: document.getElementById('last-reset-summary'),
+    restoreLastResetBtn: document.getElementById('restore-last-reset-btn'),
+    historyList: document.getElementById('history-list'),
+
     toastContainer: document.getElementById('toast-container')
   };
 
   /* ------------------------------------------------------------------------
-     Persistence Helpers (with QuotaExceededError Image-Stripping Fallback)
+     Safe Schema Merge, Legacy Migration & Persistence Helpers
      ------------------------------------------------------------------------ */
+  function safeSetLocalStorage(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function safeMergeImageItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const data = typeof raw.data === 'string' ? raw.data : '';
+    return {
+      id: typeof raw.id === 'string' && raw.id ? raw.id : `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: typeof raw.name === 'string' && raw.name ? raw.name : '이미지',
+      mimeType: typeof raw.mimeType === 'string' && raw.mimeType ? raw.mimeType : 'image/jpeg',
+      width: Number(raw.width) || 0,
+      height: Number(raw.height) || 0,
+      data,
+      stripped: Boolean(raw.stripped) || !data,
+      note: typeof raw.note === 'string' ? raw.note : (data ? '' : '[이미지 첨부됨]')
+    };
+  }
+
+  function safeMergeMessage(raw, index = 0) {
+    if (!raw || typeof raw !== 'object') return null;
+    const isUser = raw.role === 'user' || raw.personaId === 'user';
+    const images = Array.isArray(raw.images)
+      ? raw.images.map(safeMergeImageItem).filter(Boolean)
+      : [];
+
+    if (isUser) {
+      const target = ['all', 'planner', 'reviewer', 'lead'].includes(raw.target) ? raw.target : 'all';
+      return {
+        role: 'user',
+        personaId: 'user',
+        personaName: typeof raw.personaName === 'string' && raw.personaName ? raw.personaName : '나 (총괄)',
+        personaRole: typeof raw.personaRole === 'string' && raw.personaRole ? raw.personaRole : '총괄',
+        target,
+        content: typeof raw.content === 'string' ? raw.content : '',
+        images,
+        timestamp: typeof raw.timestamp === 'string' && raw.timestamp ? raw.timestamp : new Date().toISOString()
+      };
+    }
+
+    const personaId = PERSONAS[raw.personaId] ? raw.personaId : 'planner';
+    const persona = PERSONAS[personaId];
+    return {
+      role: 'assistant',
+      turn: Number(raw.turn) || (index + 1),
+      totalTurns: Number(raw.totalTurns) || 3,
+      isFollowup: Boolean(raw.isFollowup),
+      personaId,
+      personaName: typeof raw.personaName === 'string' && raw.personaName ? raw.personaName : persona.name,
+      personaRole: typeof raw.personaRole === 'string' && raw.personaRole ? raw.personaRole : persona.role,
+      content: typeof raw.content === 'string' ? raw.content : '',
+      images,
+      timestamp: typeof raw.timestamp === 'string' && raw.timestamp ? raw.timestamp : new Date().toISOString()
+    };
+  }
+
+  function safeMergeProject(parsed) {
+    const base = createEmptyProject();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return base;
+    }
+
+    const mergedResults = { ...base.results };
+    if (parsed.results && typeof parsed.results === 'object') {
+      EXPERT_KEYS.forEach((k) => {
+        if (typeof parsed.results[k] === 'string') {
+          mergedResults[k] = parsed.results[k];
+        }
+      });
+    }
+
+    const messages = Array.isArray(parsed.messages)
+      ? parsed.messages.map((m, i) => safeMergeMessage(m, i)).filter(Boolean)
+      : [];
+
+    const missionImages = Array.isArray(parsed.missionImages)
+      ? parsed.missionImages.map(safeMergeImageItem).filter(Boolean)
+      : [];
+
+    return {
+      ...base,
+      id: typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : base.id,
+      schemaVersion: SCHEMA_VERSION,
+      createdAt: typeof parsed.createdAt === 'string' && parsed.createdAt ? parsed.createdAt : base.createdAt,
+      updatedAt: typeof parsed.updatedAt === 'string' && parsed.updatedAt ? parsed.updatedAt : base.updatedAt,
+      mission: typeof parsed.mission === 'string' ? parsed.mission : '',
+      missionImages,
+      turns: [3, 4, 5].includes(Number(parsed.turns)) ? Number(parsed.turns) : 3,
+      isDemoSession: Boolean(parsed.isDemoSession),
+      dispatched: Boolean(parsed.dispatched),
+      messages,
+      dispatch: normalizeDispatch(parsed.dispatch),
+      results: mergedResults,
+      museHandoffApplied: Boolean(parsed.museHandoffApplied),
+      finalReport: typeof parsed.finalReport === 'string' ? parsed.finalReport : ''
+    };
+  }
+
+  function hasMeaningfulProjectContent(proj) {
+    if (!proj || typeof proj !== 'object') return false;
+    return Boolean(
+      (proj.mission && proj.mission.trim()) ||
+      (Array.isArray(proj.messages) && proj.messages.length > 0) ||
+      (Array.isArray(proj.missionImages) && proj.missionImages.length > 0) ||
+      (proj.finalReport && proj.finalReport.trim()) ||
+      EXPERT_KEYS.some((k) => proj.results && typeof proj.results[k] === 'string' && proj.results[k].trim())
+    );
+  }
+
+  function findLegacyProjectKeys() {
+    const knownLegacy = [
+      'ai_tower_project',
+      'ai_control_tower_project',
+      'ai_control_tower_state',
+      'ai_tower_state',
+      'ai_team_project'
+    ];
+    const found = [];
+    const seen = new Set([
+      STORAGE_KEYS.SETTINGS,
+      STORAGE_KEYS.PROJECT,
+      STORAGE_KEYS.PROJECT_BACKUP,
+      STORAGE_KEYS.HISTORY,
+      STORAGE_KEYS.LAST_RESET
+    ]);
+
+    try {
+      knownLegacy.forEach((k) => {
+        if (!seen.has(k) && localStorage.getItem(k)) {
+          found.push(k);
+          seen.add(k);
+        }
+      });
+
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || seen.has(k)) continue;
+        if (/_backup/i.test(k) || k.startsWith(STORAGE_KEYS.CORRUPT_BACKUP_PREFIX)) continue;
+        if (/^ai[_-]?(tower|team|control).*project/i.test(k)) {
+          found.push(k);
+          seen.add(k);
+        }
+      }
+    } catch (_) {
+      // Ignore storage enumeration errors
+    }
+
+    return found;
+  }
+
+  function preserveCorruptRaw(raw, sourceKey) {
+    const backupKey = `${STORAGE_KEYS.CORRUPT_BACKUP_PREFIX}${Date.now()}`;
+    const saved = safeSetLocalStorage(backupKey, raw);
+    startupNotifications.push({
+      type: 'warning',
+      duration: 6500,
+      message: saved
+        ? `기존 저장 데이터(${sourceKey})를 읽는 중 오류가 발생해 원본 문자열을 백업 키(${backupKey})에 안전하게 보존했습니다.`
+        : `기존 저장 데이터(${sourceKey})를 읽는 중 오류가 발생했습니다. 원본 키는 덮어쓰지 않고 유지했습니다.`
+    });
+  }
+
   function loadSettings() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
@@ -372,7 +669,7 @@
         };
       }
     } catch (_) {
-      // Ignore corrupt storage
+      // Ignore corrupt settings
     }
     return { apiKey: '', model: DEFAULT_MODEL };
   }
@@ -386,26 +683,100 @@
   }
 
   function loadProject() {
+    let raw = null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEYS.PROJECT);
+      raw = localStorage.getItem(STORAGE_KEYS.PROJECT);
+    } catch (_) {
+      return createEmptyProject();
+    }
+
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          preserveCorruptRaw(raw, STORAGE_KEYS.PROJECT);
+          return createEmptyProject();
+        }
+        // Snapshot pre-v2 raw project once into _backup before schema upgrade
+        if (!parsed.schemaVersion || parsed.schemaVersion < SCHEMA_VERSION) {
+          if (!localStorage.getItem(STORAGE_KEYS.PROJECT_BACKUP)) {
+            safeSetLocalStorage(STORAGE_KEYS.PROJECT_BACKUP, raw);
+          }
+        }
+        return safeMergeProject(parsed);
+      } catch (_) {
+        preserveCorruptRaw(raw, STORAGE_KEYS.PROJECT);
+        return createEmptyProject();
+      }
+    }
+
+    // Current key empty -> automatically scan legacy keys and migrate without deleting originals
+    const legacyKeys = findLegacyProjectKeys();
+    for (const legacyKey of legacyKeys) {
+      const legacyRaw = localStorage.getItem(legacyKey);
+      if (!legacyRaw) continue;
+      const backupKey = `${legacyKey}_backup`;
+      if (!localStorage.getItem(backupKey)) {
+        safeSetLocalStorage(backupKey, legacyRaw);
+      }
+      try {
+        const parsed = JSON.parse(legacyRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const migrated = safeMergeProject(parsed);
+          if (hasMeaningfulProjectContent(migrated)) {
+            startupNotifications.push({
+              type: 'success',
+              duration: 5000,
+              message: `이전 저장 키(${legacyKey})에서 기존 작업을 자동 복구했습니다. (원본은 ${backupKey}에 보관됨)`
+            });
+            return migrated;
+          }
+        }
+      } catch (_) {
+        preserveCorruptRaw(legacyRaw, legacyKey);
+      }
+    }
+
+    return createEmptyProject();
+  }
+
+  function loadHistoryList() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.HISTORY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        return {
-          ...createEmptyProject(),
-          ...parsed,
-          missionImages: Array.isArray(parsed.missionImages) ? parsed.missionImages : [],
-          dispatch: normalizeDispatch(parsed.dispatch),
-          results: {
-            ...createEmptyProject().results,
-            ...(parsed.results || {})
-          },
-          messages: Array.isArray(parsed.messages) ? parsed.messages : []
-        };
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((item) => safeMergeProject(item))
+            .filter((item) => hasMeaningfulProjectContent(item))
+            .slice(0, MAX_HISTORY_ITEMS);
+        }
       }
     } catch (_) {
-      // Ignore corrupt storage
+      // Preserve raw corrupt history without overwriting
     }
-    return createEmptyProject();
+    return [];
+  }
+
+  function loadLastResetSnapshot() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.LAST_RESET);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const merged = safeMergeProject(parsed);
+          if (hasMeaningfulProjectContent(merged)) {
+            return {
+              ...merged,
+              resetAt: typeof parsed.resetAt === 'string' ? parsed.resetAt : merged.updatedAt
+            };
+          }
+        }
+      }
+    } catch (_) {
+      // Ignore corrupt snapshot
+    }
+    return null;
   }
 
   function stripImageMetaOnly(images) {
@@ -436,32 +807,478 @@
     };
   }
 
-  function saveProject() {
-    try {
-      localStorage.setItem(STORAGE_KEYS.PROJECT, JSON.stringify(project));
-    } catch (_) {
-      // QuotaExceededError defense: keep full images in memory, persist text + [이미지 첨부됨] metadata
-      try {
-        const stripped = stripImagesForStorage(project);
-        localStorage.setItem(STORAGE_KEYS.PROJECT, JSON.stringify(stripped));
-        if (!storageQuotaWarned) {
-          storageQuotaWarned = true;
-          showToast(
-            '브라우저 저장 용량 한도에 도달해 이미지 원본을 제외하고 텍스트 기록과 [이미지 첨부됨] 정보만 저장했습니다.',
-            'warning',
-            5200
-          );
-        }
-      } catch (_) {
-        if (!storageQuotaWarned) {
-          storageQuotaWarned = true;
-          showToast(
-            '브라우저 저장소 용량이 가득 차 자동 저장을 건너뛰었습니다. 현재 화면 작업은 계속 진행할 수 있습니다.',
-            'warning',
-            5000
-          );
-        }
+  function saveHistoryToLocalStorage() {
+    const textOnlyList = historyList
+      .slice(0, MAX_HISTORY_ITEMS)
+      .map((item) => stripImagesForStorage(item));
+
+    // Try saving full list; if tight on localStorage quota, progressively trim oldest entries so active text stays safe
+    for (let limit = textOnlyList.length; limit >= 1; limit--) {
+      if (safeSetLocalStorage(STORAGE_KEYS.HISTORY, JSON.stringify(textOnlyList.slice(0, limit)))) {
+        return true;
       }
+    }
+    if (!textOnlyList.length) {
+      safeSetLocalStorage(STORAGE_KEYS.HISTORY, '[]');
+    }
+    return false;
+  }
+
+  function upsertHistory(proj, { persistToIDB = true } = {}) {
+    if (!hasMeaningfulProjectContent(proj)) return;
+
+    const textSnapshot = stripImagesForStorage({
+      ...proj,
+      updatedAt: proj.updatedAt || new Date().toISOString()
+    });
+
+    const idx = historyList.findIndex((item) => item.id === textSnapshot.id);
+    if (idx !== -1) {
+      historyList[idx] = textSnapshot;
+    } else {
+      historyList.unshift(textSnapshot);
+    }
+
+    historyList.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
+    if (historyList.length > MAX_HISTORY_ITEMS) {
+      historyList = historyList.slice(0, MAX_HISTORY_ITEMS);
+    }
+
+    saveHistoryToLocalStorage();
+    if (persistToIDB) {
+      ProjectIDB.put(proj);
+    }
+    updateHistoryCountBadge();
+  }
+
+  function saveLastResetSnapshot(proj) {
+    if (!hasMeaningfulProjectContent(proj)) return;
+    const resetAt = new Date().toISOString();
+    const fullSnapshot = { ...proj, resetAt };
+    lastResetSnapshot = stripImagesForStorage(fullSnapshot);
+
+    safeSetLocalStorage(STORAGE_KEYS.LAST_RESET, JSON.stringify(lastResetSnapshot));
+    ProjectIDB.put({ ...fullSnapshot, id: IDB_LAST_RESET_KEY });
+  }
+
+  function archiveCurrentBeforeReplace({ markAsReset = false } = {}) {
+    if (!hasMeaningfulProjectContent(project)) return;
+    project.updatedAt = new Date().toISOString();
+    upsertHistory(project, { persistToIDB: true });
+    if (markAsReset) {
+      saveLastResetSnapshot(project);
+    }
+  }
+
+  function saveProject({ skipHistory = false } = {}) {
+    project.schemaVersion = SCHEMA_VERSION;
+    project.updatedAt = new Date().toISOString();
+
+    // 1. Async write full project (including Base64 images) to IndexedDB
+    ProjectIDB.put(project);
+
+    // 2. Sync write to localStorage: offload large images so text conversations ALWAYS persist cleanly
+    const fullJson = JSON.stringify(project);
+    const shouldStripFirst = fullJson.length > LOCAL_STORAGE_IMAGE_SOFT_LIMIT && idbAvailable;
+
+    let savedFull = false;
+    if (!shouldStripFirst) {
+      savedFull = safeSetLocalStorage(STORAGE_KEYS.PROJECT, fullJson);
+    }
+
+    if (!savedFull) {
+      const stripped = stripImagesForStorage(project);
+      const savedTextOnly = safeSetLocalStorage(STORAGE_KEYS.PROJECT, JSON.stringify(stripped));
+      if (!savedTextOnly && !storageQuotaWarned) {
+        storageQuotaWarned = true;
+        showToast(
+          '브라우저 localStorage 용량이 부족합니다. [API 설정 → 백업 내보내기]로 JSON 백업을 권장합니다.',
+          'warning',
+          5200
+        );
+      } else if (savedTextOnly && !idbAvailable && !storageQuotaWarned) {
+        storageQuotaWarned = true;
+        showToast(
+          '브라우저 저장 용량 한도에 도달해 이미지 원본을 제외하고 텍스트 기록과 [이미지 첨부됨] 정보만 저장했습니다.',
+          'warning',
+          5200
+        );
+      }
+    }
+
+    // 3. Keep history archive automatically updated
+    if (!skipHistory && hasMeaningfulProjectContent(project)) {
+      upsertHistory(project, { persistToIDB: false });
+    }
+  }
+
+  function mergeHydratedImages(targetProj, idbProj) {
+    if (!idbProj || typeof idbProj !== 'object') return false;
+    let changed = false;
+
+    if (Array.isArray(idbProj.missionImages) && idbProj.missionImages.length) {
+      const targetHasFull = (targetProj.missionImages || []).some((im) => im && !im.stripped && im.data);
+      const idbHasFull = idbProj.missionImages.some((im) => im && !im.stripped && im.data);
+      if (!targetHasFull && idbHasFull) {
+        targetProj.missionImages = idbProj.missionImages.map(safeMergeImageItem).filter(Boolean);
+        changed = true;
+      }
+    }
+
+    if (Array.isArray(idbProj.messages) && Array.isArray(targetProj.messages)) {
+      const idbImgByTs = new Map();
+      idbProj.messages.forEach((m) => {
+        if (m && Array.isArray(m.images) && m.images.some((im) => im && !im.stripped && im.data)) {
+          idbImgByTs.set(`${m.timestamp || ''}|${m.content || ''}`, m.images);
+        }
+      });
+
+      targetProj.messages.forEach((m) => {
+        if (!m || !Array.isArray(m.images) || !m.images.length) return;
+        const hasStripped = m.images.some((im) => im && im.stripped);
+        if (!hasStripped) return;
+        const found = idbImgByTs.get(`${m.timestamp || ''}|${m.content || ''}`);
+        if (found) {
+          m.images = found.map(safeMergeImageItem).filter(Boolean);
+          changed = true;
+        }
+      });
+    }
+
+    return changed;
+  }
+
+  async function hydrateFromIndexedDB() {
+    try {
+      await ProjectIDB.open();
+      idbAvailable = true;
+    } catch (_) {
+      idbAvailable = false;
+    }
+
+    updateStorageStatusBadge();
+    if (!idbAvailable) return;
+
+    // Hydrate full images for active project if localStorage only stored stripped metadata
+    if (hasMeaningfulProjectContent(project)) {
+      const idbActive = await ProjectIDB.get(project.id);
+      if (idbActive && mergeHydratedImages(project, idbActive)) {
+        renderMeetingFeed();
+        renderBridgeCards({ applyAutoCollapse: false });
+      } else if (!idbActive) {
+        // Seed IndexedDB with current project on first upgrade
+        ProjectIDB.put(project);
+      }
+    }
+
+    // Seed current active project into history if meaningful and missing
+    if (hasMeaningfulProjectContent(project) && !historyList.some((h) => h.id === project.id)) {
+      upsertHistory(project, { persistToIDB: true });
+    }
+  }
+
+  function updateStorageStatusBadge() {
+    if (!el.storageStatusPill) return;
+    if (idbAvailable) {
+      el.storageStatusPill.textContent = 'IndexedDB + localStorage 보호 중';
+      el.storageStatusPill.className = 'pill pill--done';
+    } else {
+      el.storageStatusPill.textContent = 'localStorage 텍스트 보호 모드';
+      el.storageStatusPill.className = 'pill pill--neutral';
+    }
+  }
+
+  function updateHistoryCountBadge() {
+    if (!el.historyCountBadge) return;
+    el.historyCountBadge.textContent = String(historyList.length);
+  }
+
+  function formatDateTimeShort(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('ko-KR', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  }
+
+  function renderHistoryModal() {
+    if (!el.historyList) return;
+
+    // 1. Render last reset recovery banner
+    if (el.lastResetBanner && lastResetSnapshot && hasMeaningfulProjectContent(lastResetSnapshot)) {
+      el.lastResetBanner.classList.remove('hidden');
+      const title = lastResetSnapshot.mission.trim() || '(제목 없는 작업)';
+      const when = formatDateTimeShort(lastResetSnapshot.resetAt || lastResetSnapshot.updatedAt);
+      el.lastResetSummary.textContent = `${title} · 대화 ${lastResetSnapshot.messages.length}건 (${when} 백업)`;
+    } else if (el.lastResetBanner) {
+      el.lastResetBanner.classList.add('hidden');
+    }
+
+    // 2. Render saved project list
+    el.historyList.innerHTML = '';
+
+    if (!historyList.length) {
+      const empty = document.createElement('div');
+      empty.className = 'history-empty';
+      empty.textContent = '보관된 프로젝트가 아직 없습니다. 회의를 시작하거나 의견을 입력하면 자동으로 보관함에 저장됩니다.';
+      el.historyList.appendChild(empty);
+      refreshIcons();
+      return;
+    }
+
+    historyList.forEach((item) => {
+      const isCurrent = item.id === project.id;
+      const filledResults = EXPERT_KEYS.filter((k) => (item.results?.[k] || '').trim().length > 0).length;
+      const imageCount =
+        (item.missionImages?.length || 0) +
+        (item.messages || []).reduce((sum, m) => sum + (m.images?.length || 0), 0);
+
+      const row = document.createElement('div');
+      row.className = `history-item${isCurrent ? ' is-current' : ''}`;
+
+      const main = document.createElement('div');
+      main.className = 'history-item__main';
+      main.innerHTML = `
+        <div class="history-item__title-row">
+          ${isCurrent ? '<span class="pill pill--active">현재 작업</span>' : ''}
+          <h3 class="history-item__title"></h3>
+        </div>
+        <div class="history-item__meta">
+          <span>대화 ${item.messages.length}건</span>
+          <span>외부 결과 ${filledResults}/5</span>
+          ${imageCount > 0 ? `<span>이미지 ${imageCount}장</span>` : ''}
+          <span>${formatDateTimeShort(item.updatedAt)}</span>
+        </div>
+      `;
+      main.querySelector('.history-item__title').textContent = item.mission.trim() || '(미션 제목 없음)';
+      main.addEventListener('click', () => {
+        if (!isCurrent) switchToProject(item.id);
+        else closeModal('history-modal');
+      });
+
+      const actions = document.createElement('div');
+      actions.className = 'history-item__actions';
+
+      if (!isCurrent) {
+        const loadBtn = document.createElement('button');
+        loadBtn.type = 'button';
+        loadBtn.className = 'btn btn--surface btn--xs';
+        loadBtn.innerHTML = '<i data-lucide="folder-open"></i><span>열기</span>';
+        loadBtn.addEventListener('click', () => switchToProject(item.id));
+        actions.appendChild(loadBtn);
+      }
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'icon-btn';
+      delBtn.title = '보관함에서 삭제';
+      delBtn.setAttribute('aria-label', '보관함에서 삭제');
+      delBtn.innerHTML = '<i data-lucide="trash-2"></i>';
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        deleteHistoryItem(item.id);
+      });
+      actions.appendChild(delBtn);
+
+      row.appendChild(main);
+      row.appendChild(actions);
+      el.historyList.appendChild(row);
+    });
+
+    refreshIcons();
+  }
+
+  async function switchToProject(targetId) {
+    if (isRunningMeeting) {
+      showToast('회의가 진행 중입니다. 먼저 [회의 중단] 후 전환해 주세요.', 'warning');
+      return;
+    }
+
+    const fallbackItem = historyList.find((item) => item.id === targetId);
+    if (!fallbackItem) return;
+
+    // Save current project before switching
+    if (hasMeaningfulProjectContent(project)) {
+      upsertHistory(project, { persistToIDB: true });
+    }
+
+    const idbFull = idbAvailable ? await ProjectIDB.get(targetId) : null;
+    const loaded = safeMergeProject(idbFull || fallbackItem);
+    if (idbFull) {
+      mergeHydratedImages(loaded, idbFull);
+    }
+
+    pendingMissionImages = [];
+    pendingChatImages = [];
+    storageQuotaWarned = false;
+    project = loaded;
+    saveProject({ skipHistory: true });
+    renderAll();
+    closeModal('history-modal');
+    showToast(`"${(project.mission || '프로젝트').slice(0, 32)}" 작업을 불러왔습니다.`, 'success');
+  }
+
+  async function restoreLastResetSnapshot() {
+    if (isRunningMeeting) {
+      showToast('회의가 진행 중입니다. 먼저 [회의 중단] 후 복구해 주세요.', 'warning');
+      return;
+    }
+    if (!lastResetSnapshot) {
+      showToast('복구할 직전 초기화 스냅샷이 없습니다.', 'info');
+      return;
+    }
+
+    if (hasMeaningfulProjectContent(project)) {
+      upsertHistory(project, { persistToIDB: true });
+    }
+
+    const idbSnap = idbAvailable ? await ProjectIDB.get(IDB_LAST_RESET_KEY) : null;
+    const source = idbSnap && idbSnap.resetAt === lastResetSnapshot.resetAt ? idbSnap : lastResetSnapshot;
+    const restored = safeMergeProject({
+      ...source,
+      id: lastResetSnapshot.id || generateProjectId()
+    });
+
+    pendingMissionImages = [];
+    pendingChatImages = [];
+    storageQuotaWarned = false;
+    project = restored;
+    saveProject();
+    renderAll();
+    closeModal('history-modal');
+    showToast('초기화 직전 작업을 복구했습니다.', 'success');
+  }
+
+  async function deleteHistoryItem(targetId) {
+    const target = historyList.find((h) => h.id === targetId);
+    if (!target) return;
+
+    const title = target.mission.trim() || '(미션 제목 없음)';
+    if (!window.confirm(`"${title}" 항목을 보관함에서 삭제할까요?`)) {
+      return;
+    }
+
+    historyList = historyList.filter((h) => h.id !== targetId);
+    saveHistoryToLocalStorage();
+    if (targetId !== project.id) {
+      await ProjectIDB.del(targetId);
+    }
+    updateHistoryCountBadge();
+    renderHistoryModal();
+    showToast('보관함 항목을 삭제했습니다.', 'info');
+  }
+
+  function startFreshProject({ markAsReset = false } = {}) {
+    if (isRunningMeeting) return;
+    archiveCurrentBeforeReplace({ markAsReset });
+    pendingMissionImages = [];
+    pendingChatImages = [];
+    storageQuotaWarned = false;
+    project = createEmptyProject();
+    saveProject({ skipHistory: true });
+    renderAll();
+  }
+
+  async function exportBackupJson() {
+    try {
+      const fullHistory = [];
+      for (const item of historyList) {
+        const idbCopy = idbAvailable ? await ProjectIDB.get(item.id) : null;
+        fullHistory.push(idbCopy ? safeMergeProject(idbCopy) : item);
+      }
+
+      const idbReset = idbAvailable && lastResetSnapshot
+        ? await ProjectIDB.get(IDB_LAST_RESET_KEY)
+        : null;
+
+      const bundle = {
+        app: 'ai-team-control-tower',
+        schemaVersion: SCHEMA_VERSION,
+        exportedAt: new Date().toISOString(),
+        modelPreference: settings.model,
+        activeProject: project,
+        history: fullHistory,
+        lastResetSnapshot: idbReset || lastResetSnapshot || null
+      };
+
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AI팀_컨트롤타워_백업_${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('전체 작업 및 보관함을 JSON 백업 파일로 내보냈습니다. (API 키 제외)', 'success', 4000);
+    } catch (err) {
+      showToast(err.message || '백업 파일 내보내기에 실패했습니다.', 'error');
+    }
+  }
+
+  async function importBackupJson(file) {
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('올바른 백업 JSON 형식이 아닙니다.');
+      }
+
+      // Protect current work before restoring
+      archiveCurrentBeforeReplace({ markAsReset: true });
+
+      let importedActive = null;
+      let importedHistoryCount = 0;
+
+      if (parsed.activeProject && typeof parsed.activeProject === 'object') {
+        importedActive = safeMergeProject(parsed.activeProject);
+        if (Array.isArray(parsed.history)) {
+          for (const h of parsed.history) {
+            const merged = safeMergeProject(h);
+            if (hasMeaningfulProjectContent(merged)) {
+              upsertHistory(merged, { persistToIDB: true });
+              importedHistoryCount++;
+            }
+          }
+        }
+        if (parsed.lastResetSnapshot && typeof parsed.lastResetSnapshot === 'object') {
+          const mergedReset = safeMergeProject(parsed.lastResetSnapshot);
+          if (hasMeaningfulProjectContent(mergedReset)) {
+            saveLastResetSnapshot(mergedReset);
+          }
+        }
+      } else if ('mission' in parsed || 'messages' in parsed || 'dispatch' in parsed) {
+        // Single project JSON import support
+        importedActive = safeMergeProject(parsed);
+      } else {
+        throw new Error('백업 파일에서 프로젝트 데이터를 찾을 수 없습니다.');
+      }
+
+      if (importedActive) {
+        pendingMissionImages = [];
+        pendingChatImages = [];
+        storageQuotaWarned = false;
+        project = importedActive;
+        saveProject();
+      }
+
+      renderAll();
+      closeModal('api-modal');
+      showToast(
+        importedHistoryCount > 0
+          ? `백업을 복원했습니다 (현재 작업 + 보관함 ${importedHistoryCount}건).`
+          : '백업 프로젝트 데이터를 복원했습니다.',
+        'success',
+        4500
+      );
+    } catch (err) {
+      showToast(`백업 불러오기 실패: ${err.message || 'JSON 형식을 확인해 주세요.'}`, 'error', 5000);
     }
   }
 
@@ -841,6 +1658,7 @@
     const container = scope === 'mission' ? el.missionImagePreview : el.chatImagePreview;
     const attachBtn = scope === 'mission' ? el.missionAttachBtn : el.chatAttachBtn;
     const countBadge = scope === 'mission' ? el.missionAttachCount : el.chatAttachCount;
+    if (!container || !attachBtn || !countBadge) return;
 
     container.innerHTML = '';
 
@@ -1435,6 +2253,9 @@
 
     const turns = Number(el.turnsSelect.value) || 3;
 
+    // Archive existing work to history before replacing with a new meeting
+    archiveCurrentBeforeReplace({ markAsReset: false });
+
     // Reset current session for new meeting, moving staged mission images in
     pendingMissionImages = [];
     pendingChatImages = [];
@@ -1686,10 +2507,10 @@
 
   function updateComposerControls() {
     const hasMessages = project.messages.length > 0;
-    el.redispatchBtn.disabled = isRunningMeeting || !hasMessages;
-    el.chatInput.disabled = isRunningMeeting;
-    el.chatSendBtn.disabled = isRunningMeeting;
-    el.chatAttachBtn.disabled = isRunningMeeting;
+    if (el.redispatchBtn) el.redispatchBtn.disabled = isRunningMeeting || !hasMessages;
+    if (el.chatInput) el.chatInput.disabled = isRunningMeeting;
+    if (el.chatSendBtn) el.chatSendBtn.disabled = isRunningMeeting;
+    if (el.chatAttachBtn) el.chatAttachBtn.disabled = isRunningMeeting;
     el.chatTargetChips.forEach((chip) => {
       chip.disabled = isRunningMeeting;
     });
@@ -1700,7 +2521,8 @@
     el.stopMeetingBtn.classList.toggle('hidden', !running);
     el.demoMeetingBtn.disabled = running;
     el.missionInput.disabled = running;
-    el.missionAttachBtn.disabled = running;
+    if (el.missionAttachBtn) el.missionAttachBtn.disabled = running;
+    if (el.historyBtn) el.historyBtn.disabled = running;
     el.turnsSelect.disabled = running;
     el.resetProjectBtn.disabled = running;
     el.synthesizeBtn.disabled = running;
@@ -1909,6 +2731,8 @@
      ------------------------------------------------------------------------ */
   function renderAll() {
     renderHeaderStatus();
+    updateHistoryCountBadge();
+    updateStorageStatusBadge();
     el.missionInput.value = project.mission;
     el.turnsSelect.value = String(project.turns || 3);
     renderStagedPreviews('mission');
@@ -2352,6 +3176,9 @@
         el.customModelGroup.classList.remove('hidden');
         el.customModelInput.value = settings.model;
       }
+      updateStorageStatusBadge();
+    } else if (modalId === 'history-modal') {
+      renderHistoryModal();
     }
 
     modal.classList.remove('hidden');
@@ -2367,6 +3194,28 @@
      Event Listeners Binding
      ------------------------------------------------------------------------ */
   function bindEvents() {
+    // History / Archive Modal
+    if (el.historyBtn) {
+      el.historyBtn.addEventListener('click', () => {
+        if (isRunningMeeting) return;
+        openModal('history-modal');
+      });
+    }
+
+    if (el.historyNewProjectBtn) {
+      el.historyNewProjectBtn.addEventListener('click', () => {
+        if (isRunningMeeting) return;
+        startFreshProject({ markAsReset: false });
+        closeModal('history-modal');
+        showToast('현재 작업을 보관함에 저장하고 새 프로젝트를 열었습니다.', 'info');
+        el.missionInput.focus();
+      });
+    }
+
+    if (el.restoreLastResetBtn) {
+      el.restoreLastResetBtn.addEventListener('click', restoreLastResetSnapshot);
+    }
+
     // Mission submit
     el.missionForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -2386,17 +3235,19 @@
 
     el.missionInput.addEventListener('paste', (e) => handlePasteImages(e, 'mission'));
 
-    el.missionAttachBtn.addEventListener('click', () => {
-      if (isRunningMeeting) return;
-      el.missionFileInput.click();
-    });
+    if (el.missionAttachBtn && el.missionFileInput) {
+      el.missionAttachBtn.addEventListener('click', () => {
+        if (isRunningMeeting) return;
+        el.missionFileInput.click();
+      });
 
-    el.missionFileInput.addEventListener('change', async () => {
-      if (el.missionFileInput.files && el.missionFileInput.files.length) {
-        await addFilesToStaged('mission', el.missionFileInput.files);
-        el.missionFileInput.value = '';
-      }
-    });
+      el.missionFileInput.addEventListener('change', async () => {
+        if (el.missionFileInput.files && el.missionFileInput.files.length) {
+          await addFilesToStaged('mission', el.missionFileInput.files);
+          el.missionFileInput.value = '';
+        }
+      });
+    }
 
     el.turnsSelect.addEventListener('change', () => {
       project.turns = Number(el.turnsSelect.value) || 3;
@@ -2430,64 +3281,74 @@
     });
 
     // Meeting Room Director Chat: Form Submit, Paste, Attach & Enter/Shift+Enter
-    el.chatForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      handleUserChatSubmit();
-    });
-
-    el.chatInput.addEventListener('input', autoResizeChatInput);
-    el.chatInput.addEventListener('paste', (e) => handlePasteImages(e, 'chat'));
-
-    el.chatAttachBtn.addEventListener('click', () => {
-      if (isRunningMeeting) return;
-      el.chatFileInput.click();
-    });
-
-    el.chatFileInput.addEventListener('change', async () => {
-      if (el.chatFileInput.files && el.chatFileInput.files.length) {
-        await addFilesToStaged('chat', el.chatFileInput.files);
-        el.chatFileInput.value = '';
-      }
-    });
-
-    el.chatInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (el.chatForm && el.chatInput) {
+      el.chatForm.addEventListener('submit', (e) => {
         e.preventDefault();
         handleUserChatSubmit();
-      }
-    });
+      });
+
+      el.chatInput.addEventListener('input', autoResizeChatInput);
+      el.chatInput.addEventListener('paste', (e) => handlePasteImages(e, 'chat'));
+
+      el.chatInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          handleUserChatSubmit();
+        }
+      });
+    }
+
+    if (el.chatAttachBtn && el.chatFileInput) {
+      el.chatAttachBtn.addEventListener('click', () => {
+        if (isRunningMeeting) return;
+        el.chatFileInput.click();
+      });
+
+      el.chatFileInput.addEventListener('change', async () => {
+        if (el.chatFileInput.files && el.chatFileInput.files.length) {
+          await addFilesToStaged('chat', el.chatFileInput.files);
+          el.chatFileInput.value = '';
+        }
+      });
+    }
 
     // External Experts Redispatch
-    el.redispatchBtn.addEventListener('click', redispatchExternalExperts);
+    if (el.redispatchBtn) {
+      el.redispatchBtn.addEventListener('click', redispatchExternalExperts);
+    }
 
-    // Reset Project
+    // Reset Project (Always confirm & auto-save snapshot to History + Last Reset Recovery)
     el.resetProjectBtn.addEventListener('click', () => {
       if (isRunningMeeting) return;
       const hasData =
-        project.mission.trim() ||
-        project.messages.length > 0 ||
-        project.missionImages.length > 0 ||
+        hasMeaningfulProjectContent(project) ||
         pendingMissionImages.length > 0 ||
-        pendingChatImages.length > 0 ||
-        Object.values(project.results).some((v) => v.trim());
+        pendingChatImages.length > 0;
 
-      if (hasData && !window.confirm('현재 회의록과 외부 전문가 카드 내용을 모두 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)')) {
+      const confirmMessage = hasData
+        ? '현재 프로젝트를 초기화하고 새 작업을 시작할까요?\n\n※ 초기화 직전 상태는 자동으로 [보관함]과 \'직전 작업 복구\'에 백업되어 실수로 눌러도 바로 되돌릴 수 있습니다.\n(저장된 Gemini API 설정은 유지됩니다.)'
+        : '새 프로젝트로 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)';
+
+      if (!window.confirm(confirmMessage)) {
         return;
       }
 
-      pendingMissionImages = [];
-      pendingChatImages = [];
-      storageQuotaWarned = false;
-      project = createEmptyProject();
-      saveProject();
-      renderAll();
-      showToast('새 프로젝트로 초기화되었습니다.', 'info');
+      startFreshProject({ markAsReset: hasData });
+      showToast(
+        hasData
+          ? '새 프로젝트로 초기화했습니다. 실수였다면 상단 [보관함 → 직전 작업 복구]에서 바로 되돌릴 수 있습니다.'
+          : '새 프로젝트로 초기화되었습니다.',
+        'info',
+        4800
+      );
       el.missionInput.focus();
     });
 
     // Collapsible Expert Cards (Click & Keyboard)
     Object.values(el.expertCards).forEach((card) => {
+      if (!card) return;
       const header = card.querySelector('.expert-card__header');
+      if (!header) return;
       const toggle = () => {
         const nextCollapsed = !card.classList.contains('is-collapsed');
         setCardCollapsed(card, nextCollapsed);
@@ -2504,7 +3365,7 @@
 
     // Expand / Collapse All Cards
     el.toggleAllCardsBtn.addEventListener('click', () => {
-      const cards = Object.values(el.expertCards);
+      const cards = Object.values(el.expertCards).filter(Boolean);
       const allExpanded = cards.every((c) => !c.classList.contains('is-collapsed'));
       cards.forEach((c) => setCardCollapsed(c, allExpanded));
       updateToggleAllButtonLabel();
@@ -2636,8 +3497,30 @@
       openModal('report-modal');
     });
 
-    // API Settings Modal
+    // API Settings Modal & JSON Backup
     el.apiSettingsBtn.addEventListener('click', () => openModal('api-modal'));
+
+    if (el.exportBackupBtn) {
+      el.exportBackupBtn.addEventListener('click', exportBackupJson);
+    }
+
+    if (el.importBackupBtn && el.importBackupInput) {
+      el.importBackupBtn.addEventListener('click', () => {
+        if (isRunningMeeting) {
+          showToast('회의가 진행 중입니다. 먼저 [회의 중단] 후 불러와 주세요.', 'warning');
+          return;
+        }
+        el.importBackupInput.click();
+      });
+
+      el.importBackupInput.addEventListener('change', async () => {
+        const file = el.importBackupInput.files?.[0];
+        if (file) {
+          await importBackupJson(file);
+          el.importBackupInput.value = '';
+        }
+      });
+    }
 
     el.modelSelect.addEventListener('change', () => {
       const isCustom = el.modelSelect.value === 'custom';
@@ -2712,7 +3595,8 @@
       btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
     });
 
-    [el.apiModal, el.reportModal, el.imageLightboxModal].forEach((backdrop) => {
+    [el.apiModal, el.reportModal, el.imageLightboxModal, el.historyModal].forEach((backdrop) => {
+      if (!backdrop) return;
       backdrop.addEventListener('click', (e) => {
         if (e.target === backdrop) backdrop.classList.add('hidden');
       });
@@ -2723,6 +3607,7 @@
         closeModal('api-modal');
         closeModal('report-modal');
         closeModal('image-lightbox-modal');
+        closeModal('history-modal');
       }
     });
   }
@@ -2746,6 +3631,15 @@
   function init() {
     bindEvents();
     renderAll();
+
+    // Flush any startup migration / corruption recovery alerts
+    if (startupNotifications.length) {
+      startupNotifications.forEach((n) => showToast(n.message, n.type, n.duration));
+      startupNotifications.length = 0;
+    }
+
+    // Hydrate full images & archive from IndexedDB asynchronously
+    hydrateFromIndexedDB();
     registerServiceWorker();
   }
 
