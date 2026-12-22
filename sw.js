@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ai-control-tower-v2';
+const CACHE_NAME = 'ai-control-tower-v4';
 const APP_SHELL = [
   './',
   './index.html',

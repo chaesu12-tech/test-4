@@ -71,16 +71,39 @@
         </div>
       </div>
 
+      <!-- 미션 이미지 미리보기 썸네일 바 -->
+      <div id="mission-image-preview" class="attach-preview hidden" aria-label="미션 첨부 이미지 미리보기"></div>
+
       <form id="mission-form" class="mission-bar__controls" autocomplete="off">
-        <div class="mission-input-wrap">
-          <label for="mission-input" class="sr-only">오늘 처리할 업무나 콘텐츠 주제</label>
-          <i data-lucide="target" class="mission-input-wrap__icon" aria-hidden="true"></i>
+        <div class="mission-input-group">
+          <div class="mission-input-wrap">
+            <label for="mission-input" class="sr-only">오늘 처리할 업무나 콘텐츠 주제</label>
+            <i data-lucide="target" class="mission-input-wrap__icon" aria-hidden="true"></i>
+            <input
+              type="text"
+              id="mission-input"
+              class="mission-input"
+              placeholder="오늘 처리할 업무나 콘텐츠 주제를 입력하세요 (이미지 Ctrl+V 붙여넣기 가능)"
+            />
+          </div>
+
           <input
-            type="text"
-            id="mission-input"
-            class="mission-input"
-            placeholder="오늘 처리할 업무나 콘텐츠 주제를 입력하세요 (예: 이번 주말 신메뉴 출시 인스타·쓰레드 홍보 + 원두 납품처 일정 확인)"
+            type="file"
+            id="mission-file-input"
+            class="sr-only"
+            accept="image/*"
+            multiple
           />
+          <button
+            type="button"
+            id="mission-attach-btn"
+            class="btn btn--surface attach-btn"
+            title="미션 참고 이미지 첨부 (최대 4장 · 자동 압축)"
+            aria-label="미션 이미지 첨부"
+          >
+            <i data-lucide="paperclip"></i>
+            <span id="mission-attach-count" class="attach-btn__count hidden">0</span>
+          </button>
         </div>
 
         <div class="mission-actions">
@@ -106,7 +129,7 @@
             class="btn btn--danger hidden"
           >
             <i data-lucide="square"></i>
-            <span>회의 중지</span>
+            <span>회의 중단</span>
           </button>
 
           <button
@@ -194,6 +217,63 @@
             </div>
           </div>
         </div>
+
+        <!-- 회의실 하단 채팅 입력 및 지시서 재배포 영역 -->
+        <div class="meeting-composer" aria-label="총괄 의견 입력 및 지시서 재배포">
+          <div class="meeting-composer__toolbar">
+            <div id="chat-target-chips" class="target-chips" role="radiogroup" aria-label="응답 대상 선택">
+              <button type="button" class="target-chip is-active" data-target="all" role="radio" aria-checked="true">전체 토론</button>
+              <button type="button" class="target-chip target-chip--planner" data-target="planner" role="radio" aria-checked="false">@기획자</button>
+              <button type="button" class="target-chip target-chip--reviewer" data-target="reviewer" role="radio" aria-checked="false">@검수자</button>
+              <button type="button" class="target-chip target-chip--lead" data-target="lead" role="radio" aria-checked="false">@팀장</button>
+            </div>
+
+            <button
+              type="button"
+              id="redispatch-btn"
+              class="btn btn--surface btn--xs redispatch-btn"
+              disabled
+              title="지금까지의 전체 대화(총괄 의견 포함)를 반영해 외부 전문가 5곳의 지시서를 재배포합니다 (기존 입력 결과·메모 유지)"
+            >
+              <i data-lucide="refresh-cw"></i>
+              <span>지시서 재배포</span>
+            </button>
+          </div>
+
+          <!-- 채팅 이미지 미리보기 썸네일 바 -->
+          <div id="chat-image-preview" class="attach-preview attach-preview--compact hidden" aria-label="채팅 첨부 이미지 미리보기"></div>
+
+          <form id="chat-form" class="meeting-composer__form">
+            <input
+              type="file"
+              id="chat-file-input"
+              class="sr-only"
+              accept="image/*"
+              multiple
+            />
+            <button
+              type="button"
+              id="chat-attach-btn"
+              class="btn btn--surface attach-btn attach-btn--chat"
+              title="채팅에 이미지 첨부 (최대 4장 · Ctrl+V 붙여넣기 가능)"
+              aria-label="채팅 이미지 첨부"
+            >
+              <i data-lucide="paperclip"></i>
+              <span id="chat-attach-count" class="attach-btn__count hidden">0</span>
+            </button>
+            <label for="chat-input" class="sr-only">총괄 의견 입력</label>
+            <textarea
+              id="chat-input"
+              class="chat-input"
+              rows="1"
+              placeholder="총괄 의견을 입력하세요… (Enter 전송 · Shift+Enter 줄바꿈 · 이미지 Ctrl+V)"
+            ></textarea>
+            <button type="submit" id="chat-send-btn" class="btn btn--primary chat-send-btn">
+              <i data-lucide="send"></i>
+              <span>전송</span>
+            </button>
+          </form>
+        </div>
       </section>
 
       <!-- 우측 패널: 외부 전문가 브릿지 & 최종 취합 -->
@@ -234,6 +314,10 @@
             </div>
 
             <div id="body-pickle" class="expert-card__body">
+              <div id="pickle-image-notice" class="card-image-notice hidden" role="note">
+                <i data-lucide="image" aria-hidden="true"></i>
+                <span>원본 이미지는 해당 앱에 직접 첨부해 주세요.</span>
+              </div>
               <div class="field-block">
                 <div class="field-block__label-row">
                   <label for="pickle-prompt" class="field-label">전화 대본 / 외부 확인 지시문</label>
@@ -287,6 +371,10 @@
             </div>
 
             <div id="body-claude" class="expert-card__body">
+              <div id="claude-image-notice" class="card-image-notice hidden" role="note">
+                <i data-lucide="image" aria-hidden="true"></i>
+                <span>원본 이미지는 해당 앱에 직접 첨부해 주세요.</span>
+              </div>
               <div class="field-block">
                 <div class="field-block__label-row">
                   <label for="claude-prompt" class="field-label">
@@ -361,6 +449,10 @@
             </div>
 
             <div id="body-muse" class="expert-card__body">
+              <div id="muse-image-notice" class="card-image-notice hidden" role="note">
+                <i data-lucide="image" aria-hidden="true"></i>
+                <span>원본 이미지는 해당 앱에 직접 첨부해 주세요.</span>
+              </div>
               <div class="field-block">
                 <div class="field-block__label-row">
                   <label for="muse-prompt" class="field-label">
@@ -432,6 +524,10 @@
             </div>
 
             <div id="body-gpt" class="expert-card__body">
+              <div id="gpt-image-notice" class="card-image-notice hidden" role="note">
+                <i data-lucide="image" aria-hidden="true"></i>
+                <span>원본 이미지는 해당 앱에 직접 첨부해 주세요.</span>
+              </div>
               <div class="field-block">
                 <div class="field-block__label-row">
                   <label for="gpt-prompt" class="field-label">
@@ -494,6 +590,10 @@
             </div>
 
             <div id="body-antigravity" class="expert-card__body">
+              <div id="antigravity-image-notice" class="card-image-notice hidden" role="note">
+                <i data-lucide="image" aria-hidden="true"></i>
+                <span>원본 이미지는 해당 앱에 직접 첨부해 주세요.</span>
+              </div>
               <div class="field-block">
                 <div class="field-block__label-row">
                   <label for="antigravity-prompt" class="field-label">개발 지시서 (프롬프트)</label>
@@ -654,6 +754,21 @@
         </div>
         <article id="report-rendered" class="markdown-body"></article>
         <textarea id="report-raw" class="report-raw hidden" readonly aria-label="최종 보고서 마크다운 원본"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달 3: 첨부 이미지 크게 보기 (Lightbox) -->
+  <div id="image-lightbox-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption">
+    <div class="lightbox-card">
+      <div class="lightbox-card__header">
+        <span id="lightbox-caption" class="lightbox-card__caption">첨부 이미지</span>
+        <button type="button" class="icon-btn" data-close-modal="image-lightbox-modal" aria-label="이미지 닫기">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="lightbox-card__body">
+        <img id="lightbox-image" class="lightbox-card__img" src="" alt="확대된 첨부 이미지" />
       </div>
     </div>
   </div>

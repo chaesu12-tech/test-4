@@ -25,6 +25,10 @@
   const DEEP_LINK_MAX_CHARS = 1500;
   const EXPERT_KEYS = ['pickle', 'claude', 'muse', 'gpt', 'antigravity'];
   const ANTIGRAVITY_REMOTE_URL = 'https://antigravity.google.com/remote';
+  const MAX_IMAGES_PER_INPUT = 4;
+  const MAX_SESSION_MULTIMODAL_IMAGES = 8;
+  const MAX_IMAGE_LONG_EDGE = 1024;
+  const IMAGE_JPEG_QUALITY = 0.75;
 
   const PERSONAS = {
     planner: {
@@ -41,6 +45,7 @@
         '규칙:',
         '- 한국어로 간결하고 실무적으로 말하세요 (불필요한 인사말 생략).',
         '- 250~420자 내외로 핵심 bullet 위주로 구조화하세요.',
+        '- 첨부된 이미지가 있다면 이미지 속 텍스트·제품 특징·화면 구성·구도 등 시각적 정보를 직접 파악해 실행안에 구체적으로 반영하세요.',
         '- 이전 발언에 검수자의 지적이 있다면, 해당 지적을 직접 인용해 수용하거나 대안을 제시하며 실행안을 보완하세요.'
       ].join('\n')
     },
@@ -58,6 +63,7 @@
         '규칙:',
         '- 한국어로 직설적이지만 건설적으로 피드백하세요.',
         '- 250~400자 내외로 "지적 포인트"와 "구체적 보완안"을 명확히 구분해 작성하세요.',
+        '- 첨부된 이미지가 있다면 이미지의 디테일(가독성, 구도, 오타, UI 문제, 누락 정보 등)도 함께 점검해 구체적 보완책을 제시하세요.',
         '- 단순히 칭찬만 하지 말고 실제로 외부 확인(전화/조회), 최신 웹 검색, 문장 교정, 개발/웹앱 수정이 필요한 지점을 콕 짚어주세요.'
       ].join('\n')
     },
@@ -79,6 +85,7 @@
         '- 안티그래비티(Antigravity): 개발, 코드 작성, 웹페이지/웹앱 수정 및 배포 전담 (개발·코딩·웹페이지 제작이 필요 없는 업무면 배분 제외)',
         '규칙:',
         '- 한국어로 명쾌하게 의사결정하세요 (300~450자 내외).',
+        '- 첨부된 이미지가 있다면 이미지에서 도출된 핵심 근거와 수정 사항을 최종 방향 및 외부 툴 배분 판단에 명확히 반영하세요.',
         '- 최종 실행 방향 요약 + 각 외부 툴 배분 여부(필요/불필요)와 이유를 명확히 정리하세요.'
       ].join('\n')
     }
@@ -169,6 +176,7 @@
   function createEmptyProject() {
     return {
       mission: '',
+      missionImages: [],
       turns: 3,
       isDemoSession: false,
       dispatched: false,
@@ -186,11 +194,22 @@
     };
   }
 
+  const CHAT_TARGET_LABELS = {
+    all: '전체 토론',
+    planner: '@기획자',
+    reviewer: '@검수자',
+    lead: '@팀장'
+  };
+
   let settings = loadSettings();
   let project = loadProject();
   let isRunningMeeting = false;
   let meetingAbortController = null;
   let isRawReportMode = false;
+  let selectedChatTarget = 'all';
+  let pendingMissionImages = [];
+  let pendingChatImages = [];
+  let storageQuotaWarned = false;
 
   /* ------------------------------------------------------------------------
      DOM References
@@ -201,8 +220,12 @@
     apiStatusDot: document.getElementById('api-status-dot'),
     activeModelLabel: document.getElementById('active-model-label'),
     resetProjectBtn: document.getElementById('reset-project-btn'),
+    missionImagePreview: document.getElementById('mission-image-preview'),
     missionForm: document.getElementById('mission-form'),
     missionInput: document.getElementById('mission-input'),
+    missionFileInput: document.getElementById('mission-file-input'),
+    missionAttachBtn: document.getElementById('mission-attach-btn'),
+    missionAttachCount: document.getElementById('mission-attach-count'),
     turnsSelect: document.getElementById('turns-select'),
     startMeetingBtn: document.getElementById('start-meeting-btn'),
     stopMeetingBtn: document.getElementById('stop-meeting-btn'),
@@ -221,6 +244,15 @@
     typingSpeakerStage: document.getElementById('typing-speaker-stage'),
     personaChips: document.querySelectorAll('.persona-chip'),
     sampleChips: document.querySelectorAll('.sample-chip'),
+    chatTargetChips: document.querySelectorAll('#chat-target-chips .target-chip'),
+    redispatchBtn: document.getElementById('redispatch-btn'),
+    chatImagePreview: document.getElementById('chat-image-preview'),
+    chatForm: document.getElementById('chat-form'),
+    chatFileInput: document.getElementById('chat-file-input'),
+    chatAttachBtn: document.getElementById('chat-attach-btn'),
+    chatAttachCount: document.getElementById('chat-attach-count'),
+    chatInput: document.getElementById('chat-input'),
+    chatSendBtn: document.getElementById('chat-send-btn'),
 
     // Right Bridge Panel
     dispatchSummaryBadge: document.getElementById('dispatch-summary-badge'),
@@ -231,6 +263,13 @@
       muse: document.getElementById('card-muse'),
       gpt: document.getElementById('card-gpt'),
       antigravity: document.getElementById('card-antigravity')
+    },
+    imageNotices: {
+      pickle: document.getElementById('pickle-image-notice'),
+      claude: document.getElementById('claude-image-notice'),
+      muse: document.getElementById('muse-image-notice'),
+      gpt: document.getElementById('gpt-image-notice'),
+      antigravity: document.getElementById('antigravity-image-notice')
     },
     summaries: {
       pickle: document.getElementById('pickle-summary'),
@@ -309,11 +348,16 @@
     copyReportBtn: document.getElementById('copy-report-btn'),
     downloadReportBtn: document.getElementById('download-report-btn'),
 
+    // Image Lightbox Modal
+    imageLightboxModal: document.getElementById('image-lightbox-modal'),
+    lightboxImage: document.getElementById('lightbox-image'),
+    lightboxCaption: document.getElementById('lightbox-caption'),
+
     toastContainer: document.getElementById('toast-container')
   };
 
   /* ------------------------------------------------------------------------
-     Persistence Helpers
+     Persistence Helpers (with QuotaExceededError Image-Stripping Fallback)
      ------------------------------------------------------------------------ */
   function loadSettings() {
     try {
@@ -349,6 +393,7 @@
         return {
           ...createEmptyProject(),
           ...parsed,
+          missionImages: Array.isArray(parsed.missionImages) ? parsed.missionImages : [],
           dispatch: normalizeDispatch(parsed.dispatch),
           results: {
             ...createEmptyProject().results,
@@ -363,11 +408,60 @@
     return createEmptyProject();
   }
 
+  function stripImageMetaOnly(images) {
+    if (!Array.isArray(images)) return [];
+    return images.map((img) => ({
+      id: img.id || `img_${Date.now()}`,
+      name: img.name || '이미지',
+      mimeType: img.mimeType || 'image/jpeg',
+      width: img.width || 0,
+      height: img.height || 0,
+      data: '',
+      stripped: true,
+      note: '[이미지 첨부됨]'
+    }));
+  }
+
+  function stripImagesForStorage(proj) {
+    return {
+      ...proj,
+      missionImages: stripImageMetaOnly(proj.missionImages),
+      messages: Array.isArray(proj.messages)
+        ? proj.messages.map((m) =>
+            Array.isArray(m.images) && m.images.length
+              ? { ...m, images: stripImageMetaOnly(m.images) }
+              : m
+          )
+        : []
+    };
+  }
+
   function saveProject() {
     try {
       localStorage.setItem(STORAGE_KEYS.PROJECT, JSON.stringify(project));
     } catch (_) {
-      // Silently ignore quota errors
+      // QuotaExceededError defense: keep full images in memory, persist text + [이미지 첨부됨] metadata
+      try {
+        const stripped = stripImagesForStorage(project);
+        localStorage.setItem(STORAGE_KEYS.PROJECT, JSON.stringify(stripped));
+        if (!storageQuotaWarned) {
+          storageQuotaWarned = true;
+          showToast(
+            '브라우저 저장 용량 한도에 도달해 이미지 원본을 제외하고 텍스트 기록과 [이미지 첨부됨] 정보만 저장했습니다.',
+            'warning',
+            5200
+          );
+        }
+      } catch (_) {
+        if (!storageQuotaWarned) {
+          storageQuotaWarned = true;
+          showToast(
+            '브라우저 저장소 용량이 가득 차 자동 저장을 건너뛰었습니다. 현재 화면 작업은 계속 진행할 수 있습니다.',
+            'warning',
+            5000
+          );
+        }
+      }
     }
   }
 
@@ -532,9 +626,284 @@
   }
 
   /* ------------------------------------------------------------------------
-     Gemini REST API Client
+     Image Compression (HTML5 Canvas: max 1024px, JPEG 0.75, pure Base64)
+     & Multimodal Helpers
      ------------------------------------------------------------------------ */
-  async function callGemini({ systemInstruction, userPrompt, jsonMode = false, useSchema = false, temperature = 0.7, signal }) {
+  function getImageDataUrl(img) {
+    if (!img || img.stripped || !img.data) return '';
+    return `data:${img.mimeType || 'image/jpeg'};base64,${img.data}`;
+  }
+
+  function hasAnyProjectImages() {
+    if (Array.isArray(project.missionImages) && project.missionImages.length > 0) {
+      return true;
+    }
+    return project.messages.some(
+      (m) => Array.isArray(m.images) && m.images.length > 0
+    );
+  }
+
+  function collectSessionImages() {
+    const valid = [];
+    const pushValid = (list) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((img) => {
+        if (img && !img.stripped && typeof img.data === 'string' && img.data.length > 0) {
+          valid.push(img);
+        }
+      });
+    };
+
+    pushValid(project.missionImages);
+    project.messages.forEach((m) => pushValid(m.images));
+
+    if (valid.length <= MAX_SESSION_MULTIMODAL_IMAGES) return valid;
+    // Keep mission images + most recent chat images within cap
+    const missionValid = (project.missionImages || []).filter(
+      (img) => img && !img.stripped && img.data
+    );
+    const remainingSlots = Math.max(0, MAX_SESSION_MULTIMODAL_IMAGES - missionValid.length);
+    const chatValid = valid.slice(missionValid.length);
+    return [...missionValid.slice(0, MAX_SESSION_MULTIMODAL_IMAGES), ...chatValid.slice(-remainingSlots)];
+  }
+
+  function compressImageFile(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !file.type || !file.type.startsWith('image/')) {
+        reject(new Error('이미지 파일만 첨부할 수 있습니다.'));
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+
+      img.onload = () => {
+        try {
+          const origW = img.naturalWidth || img.width;
+          const origH = img.naturalHeight || img.height;
+          if (!origW || !origH) {
+            throw new Error('이미지 크기를 읽을 수 없습니다.');
+          }
+
+          const longEdge = Math.max(origW, origH);
+          const scale = longEdge > MAX_IMAGE_LONG_EDGE ? MAX_IMAGE_LONG_EDGE / longEdge : 1;
+          const targetW = Math.max(1, Math.round(origW * scale));
+          const targetH = Math.max(1, Math.round(origH * scale));
+
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('브라우저 Canvas를 초기화할 수 없습니다.');
+          }
+
+          // Fill white background so transparent PNGs compress cleanly to JPEG
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, targetW, targetH);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+
+          const dataUrl = canvas.toDataURL('image/jpeg', IMAGE_JPEG_QUALITY);
+          const pureBase64 = dataUrl.replace(/^data:[^;]+;base64,/, '');
+
+          resolve({
+            id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            name: file.name || `image_${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.jpg`,
+            mimeType: 'image/jpeg',
+            data: pureBase64,
+            width: targetW,
+            height: targetH,
+            stripped: false
+          });
+        } catch (err) {
+          reject(err);
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error(`이미지를 불러올 수 없습니다: ${file.name || '파일'}`));
+      };
+
+      img.src = objectUrl;
+    });
+  }
+
+  async function addFilesToStaged(scope, fileList) {
+    const files = Array.from(fileList || []).filter(
+      (f) => f && f.type && f.type.startsWith('image/')
+    );
+    if (!files.length) return;
+
+    const targetArr = scope === 'mission' ? pendingMissionImages : pendingChatImages;
+    const remaining = MAX_IMAGES_PER_INPUT - targetArr.length;
+
+    if (remaining <= 0) {
+      showToast(`이미지는 한 번에 최대 ${MAX_IMAGES_PER_INPUT}장까지 첨부할 수 있습니다.`, 'warning');
+      return;
+    }
+
+    const filesToProcess = files.slice(0, remaining);
+    if (files.length > remaining) {
+      showToast(`최대 ${MAX_IMAGES_PER_INPUT}장 제한으로 앞의 ${filesToProcess.length}장만 첨부합니다.`, 'warning');
+    }
+
+    let addedCount = 0;
+    for (const file of filesToProcess) {
+      try {
+        const compressed = await compressImageFile(file);
+        targetArr.push(compressed);
+        addedCount++;
+      } catch (err) {
+        showToast(err.message || '이미지 압축 중 오류가 발생했습니다.', 'error');
+      }
+    }
+
+    if (addedCount > 0) {
+      renderStagedPreviews(scope);
+      showToast(
+        `이미지 ${addedCount}장이 자동 압축(최대 ${MAX_IMAGE_LONG_EDGE}px JPEG)되어 첨부되었습니다.`,
+        'info',
+        2600
+      );
+    }
+  }
+
+  function handlePasteImages(event, scope) {
+    if (isRunningMeeting) return;
+    const items = event.clipboardData?.items;
+    if (!items || !items.length) return;
+
+    const imageFiles = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+
+    if (!imageFiles.length) return;
+    // If clipboard has no plain text, prevent default so nothing weird pastes
+    const plainText = event.clipboardData.getData('text/plain');
+    if (!plainText) {
+      event.preventDefault();
+    }
+    addFilesToStaged(scope, imageFiles);
+  }
+
+  function openImageLightbox(img) {
+    const src = getImageDataUrl(img);
+    if (!src) {
+      showToast('저장 용량 절약으로 이미지 원본이 제외되어 확대할 수 없습니다.', 'info');
+      return;
+    }
+    el.lightboxImage.src = src;
+    el.lightboxImage.alt = img.name || '첨부 이미지';
+    const dimText = img.width && img.height ? ` · ${img.width}×${img.height}` : '';
+    el.lightboxCaption.textContent = `${img.name || '첨부 이미지'}${dimText}`;
+    openModal('image-lightbox-modal');
+  }
+
+  function createImageStripElement(images) {
+    if (!Array.isArray(images) || !images.length) return null;
+    const strip = document.createElement('div');
+    strip.className = 'msg-images';
+
+    images.forEach((img) => {
+      const src = getImageDataUrl(img);
+      if (src) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'msg-thumb-btn';
+        btn.title = `${img.name || '첨부 이미지'} 크게 보기`;
+        btn.innerHTML = `<img src="${src}" alt="" loading="lazy" />`;
+        btn.querySelector('img').alt = img.name || '첨부 이미지';
+        btn.addEventListener('click', () => openImageLightbox(img));
+        strip.appendChild(btn);
+      } else {
+        const chip = document.createElement('span');
+        chip.className = 'msg-thumb-placeholder';
+        chip.innerHTML = `<i data-lucide="image" aria-hidden="true"></i><span></span>`;
+        chip.querySelector('span').textContent = `[이미지 첨부됨] ${img.name || ''}`.trim();
+        strip.appendChild(chip);
+      }
+    });
+
+    return strip;
+  }
+
+  function renderStagedPreviews(scope) {
+    const list = scope === 'mission' ? pendingMissionImages : pendingChatImages;
+    const container = scope === 'mission' ? el.missionImagePreview : el.chatImagePreview;
+    const attachBtn = scope === 'mission' ? el.missionAttachBtn : el.chatAttachBtn;
+    const countBadge = scope === 'mission' ? el.missionAttachCount : el.chatAttachCount;
+
+    container.innerHTML = '';
+
+    if (!list.length) {
+      container.classList.add('hidden');
+      attachBtn.classList.remove('has-files');
+      countBadge.classList.add('hidden');
+      countBadge.textContent = '0';
+      return;
+    }
+
+    container.classList.remove('hidden');
+    attachBtn.classList.add('has-files');
+    countBadge.classList.remove('hidden');
+    countBadge.textContent = String(list.length);
+
+    list.forEach((img, index) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'attach-thumb';
+
+      const imgBtn = document.createElement('button');
+      imgBtn.type = 'button';
+      imgBtn.className = 'attach-thumb__img-btn';
+      imgBtn.title = `${img.name} 크게 보기`;
+      imgBtn.innerHTML = `<img src="${getImageDataUrl(img)}" alt="" />`;
+      imgBtn.querySelector('img').alt = img.name || '첨부 이미지';
+      imgBtn.addEventListener('click', () => openImageLightbox(img));
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'attach-thumb__remove';
+      removeBtn.setAttribute('aria-label', `${img.name || '이미지'} 삭제`);
+      removeBtn.title = '첨부 삭제';
+      removeBtn.innerHTML = `<i data-lucide="x"></i>`;
+      removeBtn.addEventListener('click', () => {
+        list.splice(index, 1);
+        renderStagedPreviews(scope);
+      });
+
+      wrap.appendChild(imgBtn);
+      wrap.appendChild(removeBtn);
+      container.appendChild(wrap);
+    });
+
+    const meta = document.createElement('span');
+    meta.className = 'attach-preview__meta';
+    meta.textContent = `${list.length} / ${MAX_IMAGES_PER_INPUT}장 · 1024px 자동 압축됨`;
+    container.appendChild(meta);
+    refreshIcons();
+  }
+
+  /* ------------------------------------------------------------------------
+     Gemini REST API Client (Multimodal Support)
+     ------------------------------------------------------------------------ */
+  async function callGemini({
+    systemInstruction,
+    userPrompt,
+    images = [],
+    jsonMode = false,
+    useSchema = false,
+    temperature = 0.7,
+    signal
+  }) {
     const apiKey = settings.apiKey.trim();
     const model = settings.model.trim() || DEFAULT_MODEL;
 
@@ -555,6 +924,20 @@
       }
     }
 
+    const validImages = Array.isArray(images)
+      ? images.filter((img) => img && !img.stripped && typeof img.data === 'string' && img.data.length > 0)
+      : [];
+
+    const userParts = [{ text: userPrompt }];
+    validImages.forEach((img) => {
+      userParts.push({
+        inlineData: {
+          mimeType: img.mimeType || 'image/jpeg',
+          data: img.data
+        }
+      });
+    });
+
     const payload = {
       systemInstruction: {
         parts: [{ text: systemInstruction }]
@@ -562,7 +945,7 @@
       contents: [
         {
           role: 'user',
-          parts: [{ text: userPrompt }]
+          parts: userParts
         }
       ],
       generationConfig
@@ -579,6 +962,18 @@
 
     if (!response.ok) {
       const errMsg = data?.error?.message || `HTTP ${response.status} 오류가 발생했습니다.`;
+      const looksLikeMultimodalError =
+        validImages.length > 0 &&
+        (response.status === 400 ||
+          response.status === 404 ||
+          response.status === 422 ||
+          /image|inline|multimodal|modality|mime|media|unsupported|vision/i.test(errMsg));
+
+      if (looksLikeMultimodalError) {
+        throw new Error(
+          `선택된 모델(${model})이 이미지 입력을 지원하지 않거나 이미지 처리에 실패했습니다. [API 설정]에서 gemini-2.5-flash 또는 gemini-2.5-pro 등 멀티모달 지원 모델로 변경해 주세요. (상세: ${errMsg})`
+        );
+      }
       throw new Error(`Gemini API 오류: ${errMsg}`);
     }
 
@@ -618,8 +1013,157 @@
   function buildTranscriptText(messages) {
     if (!messages.length) return '(아직 발언 없음)';
     return messages
-      .map((m) => `[턴 ${m.turn} · ${m.personaName}(${m.personaRole})]\n${m.content}`)
+      .map((m) => {
+        if (m.role === 'user' || m.personaId === 'user') {
+          const targetLabel = CHAT_TARGET_LABELS[m.target] || '전체 토론';
+          const imgMeta =
+            Array.isArray(m.images) && m.images.length
+              ? `\n[이미지 첨부됨 ${m.images.length}장: ${m.images.map((im) => im.name || '이미지').join(', ')}]`
+              : '';
+          return `[사용자 발언 · 나 (총괄) · 대상: ${targetLabel}]\n${m.content}${imgMeta}`;
+        }
+        const tag = m.isFollowup ? '추가 응답' : `턴 ${m.turn}`;
+        return `[${tag} · ${m.personaName}(${m.personaRole})]\n${m.content}`;
+      })
       .join('\n\n---\n\n');
+  }
+
+  /* ------------------------------------------------------------------------
+     External Expert JSON Dispatch (Shared by Initial Run & Redispatch)
+     ------------------------------------------------------------------------ */
+  async function dispatchExpertsWithGemini({ mission, signal }) {
+    const sessionImages = collectSessionImages();
+    const hasImages = hasAnyProjectImages();
+
+    const dispatchSystemPrompt = [
+      '당신은 AI 팀의 팀장입니다.',
+      '지금까지의 내부 자율 회의록(총괄 사용자의 직접 발언, 추가 논의 및 첨부 이미지 분석 내용 포함)을 바탕으로 외부 전문가 5곳(pickle, claude, muse, gpt, antigravity)에 배분할 맞춤형 지시서를 정확한 JSON 객체로만 출력하세요.',
+      '',
+      '각 외부 전문가 작성 지침:',
+      '1. pickle (외부 실행/전화/조회): 전화 문의, 예약, 거래처/매장 재고 확인, 직접 확인이 필요한 경우에만 needed=true. 실제 전화할 때 그대로 읽을 수 있는 자연스러운 대본 또는 체크리스트 지시문 작성.',
+      '2. claude (문장 다듬기/최종 검수 - 무료 한도 절약형): 문장 교정·카피라이팅 다듬기·논리 검수가 필요하면 needed=true. 무료 토큰 절약을 위해 불필요한 배경 설명이나 인사말을 빼고, 다듬어야 할 핵심 원고와 구체적 요청 조건만 담은 1회성 완결 프롬프트 작성 (가급적 1,400자 이내).',
+      '3. muse (창작 및 인스타·쓰레드 SNS 발행): SNS 발행이면 task_type="sns_publish" 및 platforms 배열에 해당 플랫폼("instagram", "threads") 포함. prompt에는 인스타그램 캡션(줄바꿈/해시태그 포함)과 쓰레드 타래 문구를 구분해 바로 발행 가능한 완성본 형태로 작성하고, media_guide에 이미지 비율/촬영 구도/카드뉴스 구성 가이드를 상세히 기재. SNS 외 창작 작업이면 task_type="creative", platforms=[].',
+      '4. gpt (웹 검색/브레인스토밍): 최신 트렌드 검색, 경쟁사 조사, 가격/팩트 조회, 추가 아이디어 확장이 필요하면 needed=true. 바로 검색·브레인스토밍할 수 있는 구체적 프롬프트 작성 (가급적 1,400자 이내).',
+      '5. antigravity (개발/코드 작성/웹앱 수정 및 배포): 웹사이트·랜딩페이지 제작, 코드 작성/버그 수정, 기능 추가, GitHub Pages 등 배포 작업이 필요한 경우에만 needed=true로 설정하고 기술 요구사항·화면 구성·배포 조건이 담긴 명확한 개발 지시서를 작성하세요. 개발·코딩·웹페이지 제작이 필요 없는 업무라면 반드시 needed=false로 설정하세요.',
+      '',
+      '중요 1: 대화 중 "나 (총괄)" 사용자의 지시나 방향 수정이 있었다면 반드시 최우선으로 반영하세요.',
+      '중요 2: 첨부된 이미지가 있다면, 외부 툴에는 텍스트만 전달되므로 이미지에서 파악한 핵심 정보(텍스트, 수치, 제품/디자인 특징, UI 오류, 수정 포인트 등)를 각 전문가의 prompt 텍스트에 구체적으로 서술해 반영하세요.',
+      '필요 없는 전문가는 needed=false로 설정하고, task_summary는 "이번 미션에서는 필요하지 않음"처럼 짧게 기재하고 prompt는 빈 문자열("")로 두세요.'
+    ].join('\n');
+
+    const missionImageNote =
+      Array.isArray(project.missionImages) && project.missionImages.length
+        ? `\n[미션 첨부 이미지 ${project.missionImages.length}장: ${project.missionImages.map((im) => im.name || '이미지').join(', ')}]`
+        : '';
+
+    const dispatchUserPrompt = [
+      `[오늘의 미션]`,
+      `${mission || '(채팅 기반 자유 논의)'}${missionImageNote}`,
+      '',
+      `[내부 자율 회의 전체 회의록]`,
+      buildTranscriptText(project.messages),
+      '',
+      hasImages
+        ? '위 회의 결론, 총괄 의견, 그리고 함께 전달된 첨부 이미지에서 파악한 핵심 정보를 모두 텍스트로 녹여 지정된 JSON 스키마대로 외부 전문가 5곳의 지시서를 생성하세요.'
+        : '위 회의 결론과 총괄 의견을 충실히 반영하여 지정된 JSON 스키마대로 외부 전문가 5곳의 지시서를 생성하세요.'
+    ].join('\n');
+
+    let dispatchRawText;
+    try {
+      dispatchRawText = await callGemini({
+        systemInstruction: dispatchSystemPrompt,
+        userPrompt: dispatchUserPrompt,
+        images: sessionImages,
+        jsonMode: true,
+        useSchema: true,
+        temperature: 0.35,
+        signal
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      // Retry without strict responseSchema in case a custom model doesn't support schema constraints
+      dispatchRawText = await callGemini({
+        systemInstruction: `${dispatchSystemPrompt}\n\n반드시 다음 키 구조를 지키세요: {"pickle":{"needed":boolean,"task_summary":string,"prompt":string},"claude":{"needed":boolean,"task_summary":string,"prompt":string},"muse":{"needed":boolean,"task_type":"sns_publish"|"creative","platforms":["instagram"|"threads"],"prompt":string,"media_guide":string},"gpt":{"needed":boolean,"task_summary":string,"prompt":string},"antigravity":{"needed":boolean,"task_summary":string,"prompt":string}}`,
+        userPrompt: dispatchUserPrompt,
+        images: sessionImages,
+        jsonMode: true,
+        useSchema: false,
+        temperature: 0.35,
+        signal
+      });
+    }
+
+    const parsed = parseJsonSafely(dispatchRawText);
+    // Update only dispatch instructions; preserve project.results untouched
+    project.dispatch = normalizeDispatch(parsed);
+    project.dispatched = true;
+    project.museHandoffApplied = false;
+    saveProject();
+  }
+
+  function buildDemoDispatchForTranscript(mission, messages) {
+    const userDirectives = messages
+      .filter((m) => m.role === 'user' || m.personaId === 'user')
+      .map((m) => m.content.trim())
+      .filter(Boolean);
+    const latestDirective = userDirectives[userDirectives.length - 1] || '';
+    const topic = mission.trim() || latestDirective || '가을 신메뉴 말차 라떼 출시: 인스타·쓰레드 홍보 콘텐츠 제작, 인근 로스터리 원두 재고 전화 확인, 트렌드 키워드 리서치';
+    const combinedContext = `${topic} ${userDirectives.join(' ')}`;
+
+    const isNeedAntigravity = /개발|코드|웹앱|웹페이지|랜딩|사이트|배포|SaaS|앱|기능|UI|버그|수정|안티그래비티/i.test(combinedContext);
+    const isNeedPickle = !/단순|글쓰기만|번역만|전화\s*제외|피클\s*빼/.test(combinedContext);
+    const allImages = [
+      ...(project.missionImages || []),
+      ...messages.flatMap((m) => (Array.isArray(m.images) ? m.images : []))
+    ];
+    const imageNote = allImages.length
+      ? `\n\n[첨부 이미지 분석 반영 (${allImages.length}장: ${allImages.map((im) => im.name || '이미지').join(', ')})]\n- 이미지 속 핵심 비주얼·구도·텍스트 요소를 프롬프트 맥락에 반영함`
+      : '';
+    const directiveNote = latestDirective ? `\n\n[총괄 반영 사항]\n- ${latestDirective}` : '';
+
+    return normalizeDispatch({
+      pickle: {
+        needed: isNeedPickle,
+        task_summary: isNeedPickle
+          ? (latestDirective ? '총괄 지시 반영 · 거래처/현장 핵심 일정 1분 전화 확인' : '거래처·현장 핵심 일정 및 재고 1분 전화 확인')
+          : '이번 미션에서는 외부 전화 확인 불필요',
+        prompt: isNeedPickle
+          ? `[전화 대본 — 목표: ${topic}]\n안녕하세요, 담당자님. 이번 주 진행 예정인 건 관련해서 3가지만 빠르게 확인차 연락드렸습니다.\n1) 이번 주 금요일까지 확보 가능한 수량(또는 예약 가능 시간대)이 어떻게 될까요?\n2) 긴급 추가 요청 시 마감 시간과 단가 변동이 있는지 궁금합니다.\n3) 최종 확정 회신은 오늘 오후 몇 시까지 드리면 될까요?\n\n[확인 후 기록 항목]\n- 담당자 성함 / 확정 수량·일정 / 특이사항${directiveNote}${imageNote}`
+          : ''
+      },
+      claude: {
+        needed: true,
+        task_summary: latestDirective
+          ? '총괄 피드백 반영 · SNS 원고 톤앤매너 최종 교정 (1회성)'
+          : 'SNS 발행 원고 톤앤매너 다듬기 및 첫 문장 후킹 강화 (1회성)',
+        prompt: `아래 SNS 초안을 담백하고 세련된 브랜드 톤으로 다듬어줘. 불필요한 설명 없이 [인스타 캡션]과 [쓰레드 타래] 최종본만 바로 출력해.\n\n[조건]\n- 과장된 감탄사("대박", "강추") 제거, 첫 2줄에서 시선 끌기\n- 인스타그램: 가독성 좋은 줄바꿈 + 관련 해시태그 6개\n- 쓰레드: 대화체 3연속 타래 (각 180자 이내)${latestDirective ? `\n- 총괄 추가 요청: ${latestDirective}` : ''}${allImages.length ? `\n- 첨부 이미지(${allImages.length}장)의 시각적 분위기·포인트를 문장에 자연스럽게 녹이기` : ''}\n\n[미션 및 초안]\n주제: ${topic}\n초안: 이번 주 새롭게 준비한 소식을 공개합니다. 오래 테스트하며 디테일을 다듬었고 한정 수량으로 먼저 선보입니다. 주말 방문 전 일정 참고해 주세요.`
+      },
+      muse: {
+        needed: true,
+        task_type: 'sns_publish',
+        platforms: ['instagram', 'threads'],
+        prompt: `[인스타그램 캡션]\n기다리던 이번 주 새 소식, 드디어 꺼내놓습니다.\n\n수차례 테스트 끝에 가장 균형 잡힌 조합으로 완성했어요.\n이번 주말부터 한정 수량으로 먼저 만나보실 수 있습니다.\n\n• 주제: ${topic}${latestDirective ? `\n• 핵심 반영: ${latestDirective}` : ''}\n• 안내: 프로필 링크에서 상세 일정 확인\n\n#신메뉴 #주말추천 #브랜드기록 #한정수량 #오픈소식 #로컬트렌드\n\n---\n\n[쓰레드 3연속 타래]\n1/3 이번 주 내내 이것만 붙잡고 테스트했습니다. "${topic}" 준비하면서 가장 고민했던 한 가지를 공유해볼게요.\n\n2/3 화려한 설명보다 딱 첫 경험이 기억에 남게 만들고 싶었어요.${latestDirective ? ` 특히 "${latestDirective}" 포인트를 최우선으로 반영했습니다.` : ' 불필요한 요소는 덜어내고 핵심 디테일에 집중했습니다.'}\n\n3/3 이번 주말 첫 공개합니다. 혹시 가장 기대되는 포인트나 궁금한 점이 있다면 답글로 남겨주세요!`,
+        media_guide: allImages.length
+          ? `• 첨부된 원본 이미지 ${allImages.length}장(${allImages.map((im) => im.name || '이미지').join(', ')})을 4:5 비율로 크롭해 첫 장 메인 컷으로 직접 업로드하세요.\n• 텍스트 오버레이는 최소화하고, 필요 시 2~3번 슬라이드에 핵심 일정 타이포 카드를 덧붙여 구성하세요.`
+          : '• 인스타 메인(4:5 세로): 자연광이 들어오는 창가에서 피사체 질감이 살아나는 클로즈업 1컷 (텍스트 오버레이 없음)\n• 인스타 2~3번 슬라이드: 준비 과정 디테일 컷 + 핵심 일정 미니멀 타이포 카드\n• 쓰레드 첨부: 현장감이 느껴지는 3~5초 무보정 숏클립 또는 비하인드 스냅 1장'
+      },
+      gpt: {
+        needed: true,
+        task_summary: latestDirective
+          ? '총괄 의견 기반 최신 트렌드·벤치마크 웹 검색'
+          : '최신 트렌드 키워드·경쟁 사례 5개 웹 검색 요약',
+        prompt: `다음 주제와 관련해 최근 3개월 한국 시장(인스타그램·쓰레드 중심)에서 반응이 좋은 트렌드 키워드 8개와 참고할 만한 유사 캠페인 사례 3가지를 웹 검색으로 찾아 표로 정리해줘.\n\n주제: ${topic}${directiveNote}${imageNote}\n출력 형식: 1) 추천 키워드/해시태그 8개 (이유 한 줄씩) 2) 벤치마크 사례 3개 (후킹 문구 특징 중심)`
+      },
+      antigravity: {
+        needed: isNeedAntigravity,
+        task_summary: isNeedAntigravity
+          ? (latestDirective ? '총괄 지시 반영 · 웹앱/랜딩페이지 수정 및 배포' : '웹앱/랜딩페이지 핵심 UI 수정, 반응형 검수 및 배포')
+          : '개발·코딩·웹페이지 제작이 필요 없는 업무',
+        prompt: isNeedAntigravity
+          ? `[안티그래비티 개발 지시서 — 목표: ${topic}]\n1. 작업 범위:\n   - 메인 히어로 섹션에 런칭 핵심 메시지와 CTA 버튼(대기자 등록 / 체험하기) 반영\n   - 가격·주요 기능 비교 섹션의 모바일(390px) 반응형 레이아웃 점검 및 수정\n   - Open Graph(OG) 메타 태그 및 공유 미리보기 타이틀 최신화${directiveNote}${imageNote}\n2. 검증 기준:\n   - 데스크톱/모바일 뷰포트에서 콘솔 에러 0건 및 가로 스크롤 없음 확인\n3. 산출물:\n   - 변경 사항 요약 및 배포 URL 회신`
+          : ''
+      }
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -628,6 +1172,7 @@
   async function runRealMeeting(mission, turns, signal) {
     const schedule = TURN_SCHEDULES[turns] || TURN_SCHEDULES[3];
     const totalSteps = schedule.length + 1; // +1 for JSON dispatch
+    const sessionImages = collectSessionImages();
 
     for (let i = 0; i < schedule.length; i++) {
       const personaId = schedule[i];
@@ -650,6 +1195,7 @@
       const reply = await callGemini({
         systemInstruction: persona.systemPrompt,
         userPrompt,
+        images: sessionImages,
         temperature: personaId === 'lead' ? 0.55 : 0.75,
         signal
       });
@@ -673,59 +1219,7 @@
     setSpeakingState('lead', PERSONAS.lead.stageDispatch);
     updateMeetingProgress(schedule.length, totalSteps, '외부 전문가 지시서 JSON 생성 중');
 
-    const dispatchSystemPrompt = [
-      '당신은 AI 팀의 팀장입니다.',
-      '방금 종료된 내부 자율 회의록을 바탕으로 외부 전문가 5곳(pickle, claude, muse, gpt, antigravity)에 배분할 맞춤형 지시서를 정확한 JSON 객체로만 출력하세요.',
-      '',
-      '각 외부 전문가 작성 지침:',
-      '1. pickle (외부 실행/전화/조회): 전화 문의, 예약, 거래처/매장 재고 확인, 직접 확인이 필요한 경우에만 needed=true. 실제 전화할 때 그대로 읽을 수 있는 자연스러운 대본 또는 체크리스트 지시문 작성.',
-      '2. claude (문장 다듬기/최종 검수 - 무료 한도 절약형): 문장 교정·카피라이팅 다듬기·논리 검수가 필요하면 needed=true. 무료 토큰 절약을 위해 불필요한 배경 설명이나 인사말을 빼고, 다듬어야 할 핵심 원고와 구체적 요청 조건만 담은 1회성 완결 프롬프트 작성 (가급적 1,400자 이내).',
-      '3. muse (창작 및 인스타·쓰레드 SNS 발행): SNS 발행이면 task_type="sns_publish" 및 platforms 배열에 해당 플랫폼("instagram", "threads") 포함. prompt에는 인스타그램 캡션(줄바꿈/해시태그 포함)과 쓰레드 타래 문구를 구분해 바로 발행 가능한 완성본 형태로 작성하고, media_guide에 이미지 비율/촬영 구도/카드뉴스 구성 가이드를 상세히 기재. SNS 외 창작 작업이면 task_type="creative", platforms=[].',
-      '4. gpt (웹 검색/브레인스토밍): 최신 트렌드 검색, 경쟁사 조사, 가격/팩트 조회, 추가 아이디어 확장이 필요하면 needed=true. 바로 검색·브레인스토밍할 수 있는 구체적 프롬프트 작성 (가급적 1,400자 이내).',
-      '5. antigravity (개발/코드 작성/웹앱 수정 및 배포): 웹사이트·랜딩페이지 제작, 코드 작성/버그 수정, 기능 추가, GitHub Pages 등 배포 작업이 필요한 경우에만 needed=true로 설정하고 기술 요구사항·화면 구성·배포 조건이 담긴 명확한 개발 지시서를 작성하세요. 개발·코딩·웹페이지 제작이 필요 없는 업무라면 반드시 needed=false로 설정하세요.',
-      '',
-      '필요 없는 전문가는 needed=false로 설정하고, task_summary는 "이번 미션에서는 필요하지 않음"처럼 짧게 기재하고 prompt는 빈 문자열("")로 두세요.'
-    ].join('\n');
-
-    const dispatchUserPrompt = [
-      `[오늘의 미션]`,
-      mission,
-      '',
-      `[내부 자율 회의 전체 회의록]`,
-      buildTranscriptText(project.messages),
-      '',
-      '위 회의 결론을 충실히 반영하여 지정된 JSON 스키마대로 외부 전문가 5곳의 지시서를 생성하세요.'
-    ].join('\n');
-
-    let dispatchRawText;
-    try {
-      dispatchRawText = await callGemini({
-        systemInstruction: dispatchSystemPrompt,
-        userPrompt: dispatchUserPrompt,
-        jsonMode: true,
-        useSchema: true,
-        temperature: 0.35,
-        signal
-      });
-    } catch (err) {
-      if (err.name === 'AbortError') throw err;
-      // Retry without strict responseSchema in case a custom model doesn't support schema constraints
-      dispatchRawText = await callGemini({
-        systemInstruction: `${dispatchSystemPrompt}\n\n반드시 다음 키 구조를 지키세요: {"pickle":{"needed":boolean,"task_summary":string,"prompt":string},"claude":{"needed":boolean,"task_summary":string,"prompt":string},"muse":{"needed":boolean,"task_type":"sns_publish"|"creative","platforms":["instagram"|"threads"],"prompt":string,"media_guide":string},"gpt":{"needed":boolean,"task_summary":string,"prompt":string},"antigravity":{"needed":boolean,"task_summary":string,"prompt":string}}`,
-        userPrompt: dispatchUserPrompt,
-        jsonMode: true,
-        useSchema: false,
-        temperature: 0.35,
-        signal
-      });
-    }
-
-    const parsed = parseJsonSafely(dispatchRawText);
-    project.dispatch = normalizeDispatch(parsed);
-    project.dispatched = true;
-    project.museHandoffApplied = false;
-    saveProject();
-
+    await dispatchExpertsWithGemini({ mission, signal });
     updateMeetingProgress(totalSteps, totalSteps, '회의 및 지시서 배분 완료');
   }
 
@@ -774,6 +1268,50 @@
       `\n현재 마지막 ${turnNumber}/${totalTurns}턴입니다.`,
       '팀장으로서 앞선 기획자와 검수자의 논의를 종합해 최종 실행안을 확정하고, 외부 전문가 5곳(피클·클로드·뮤즈·GPT·안티그래비티) 중 어디에 어떤 역할을 배분할지 최종 결정해 주세요.'
     ].join('\n');
+  }
+
+  function buildFollowupPrompt({ mission, personaId, target, history }) {
+    const transcript = buildTranscriptText(history);
+    const isRound = target === 'all';
+
+    const roleDirective = {
+      planner: isRound
+        ? '기획자로서 방금 "나 (총괄)" 사용자가 제시한 의견을 최우선 반영해 실행안/콘셉트를 어떻게 수정할지 150~260자 내외로 간결하게 답변하세요.'
+        : '기획자로서 방금 "나 (총괄)" 사용자가 직접 질문하거나 지시한 내용에 대해 구체적이고 실행 가능한 답변을 200~350자 내외로 제시하세요.',
+      reviewer: isRound
+        ? '검수자로서 총괄 의견과 직전 기획자 답변을 보고 놓치기 쉬운 리스크나 바로 챙겨야 할 현실적 보완점을 150~260자 내외로 간결하게 짚어주세요.'
+        : '검수자로서 방금 "나 (총괄)" 사용자의 발언에 대해 리스크·보완점·체크포인트를 날카롭고 건설적으로 200~350자 내외로 답변하세요.',
+      lead: isRound
+        ? '팀장으로서 총괄 의견과 기획자·검수자의 추가 논의를 종합해 변경된 최종 방향과 외부 전문가(피클·클로드·뮤즈·GPT·안티그래비티) 재배포 시 달라질 핵심 포인트를 180~280자 내외로 확정해 주세요.'
+        : '팀장으로서 방금 "나 (총괄)" 사용자의 지시에 대해 최종 실행 판단과 외부 전문가 5곳 배분/조정 방안을 200~350자 내외로 명쾌하게 답변하세요.'
+    };
+
+    return [
+      `[오늘의 미션]\n${mission || '(채팅 기반 자유 논의)'}`,
+      `\n[지금까지의 전체 회의록 (총괄 발언 포함)]\n${transcript}`,
+      `\n[추가 응답 요청]\n${roleDirective[personaId]}`
+    ].join('\n');
+  }
+
+  function buildDemoFollowupReply({ personaId, userText, target }) {
+    const snippet = userText.length > 60 ? `${userText.slice(0, 60)}…` : userText;
+    const isRound = target === 'all';
+
+    if (personaId === 'planner') {
+      return isRound
+        ? `총괄님 의견(**"${snippet}"**) 바로 반영하겠습니다.\n- 기존 초안의 우선순위를 총괄님 방향에 맞춰 재배치하고, 핵심 메시지와 실행 동선을 그 기준으로 다시 묶겠습니다.`
+        : `총괄님께서 짚어주신 **"${snippet}"** 기준으로 기획안을 즉시 보완했습니다.\n- **핵심 변경**: 타겟에게 가장 먼저 보일 첫 문장과 핵심 CTA를 해당 지시 중심으로 재구성\n- **실행 제안**: 필요 시 우측 **[지시서 재배포]**를 눌러 외부 카드에도 바로 반영할 수 있게 정리했습니다.`;
+    }
+
+    if (personaId === 'reviewer') {
+      return isRound
+        ? `총괄님 방향과 기획자 수정안 확인했습니다. 바로 실행하기 전에 **2가지만 체크**하겠습니다.\n- 변경된 내용이 기존 홍보 문구·일정과 충돌하지 않는지 확인 필요\n- 추가 작업이 생겼다면 외부 전문가 배분 범위(특히 개발/확인 항목)를 재점검해야 합니다.`
+        : `총괄님 의견(**"${snippet}"**) 기준으로 리스크와 보완점을 점검했습니다.\n- **주의 포인트**: 방향 전환 시 기존에 준비된 카피나 일정과 어긋나는 부분이 없는지 대조가 필요합니다.\n- **보완 제안**: 핵심 변경 사항을 1줄 조건으로 고정한 뒤 클로드·뮤즈·안티그래비티 지시서에 일괄 반영하는 것이 안전합니다.`;
+    }
+
+    return isRound
+      ? `좋습니다. 총괄님 의견(**"${snippet}"**)과 두 분 논의를 반영해 **수정 방향을 확정**합니다.\n- 하단의 **[지시서 재배포]** 버튼을 누르시면 기존에 붙여넣으신 결과/메모는 그대로 유지한 채, 방금 논의된 내용을 반영해 외부 전문가 5곳 지시서만 최신화해 드리겠습니다.`
+      : `총괄님 지시(**"${snippet}"**) 확인했습니다. 팀장 권한으로 즉시 실행 방향에 반영하겠습니다.\n- 관련 외부 전문가 카드의 지시서 업데이트가 필요하시면 하단 **[지시서 재배포]** 버튼을 눌러 주세요. 이미 입력하신 결과물·메모는 덮어쓰지 않고 안전하게 유지됩니다.`;
   }
 
   /* ------------------------------------------------------------------------
@@ -855,42 +1393,7 @@
     updateMeetingProgress(schedule.length, totalSteps, '외부 전문가 지시서 JSON 배분 중 (데모)');
     await sleep(650, signal);
 
-    project.dispatch = normalizeDispatch({
-      pickle: {
-        needed: isNeedPickle,
-        task_summary: isNeedPickle ? '거래처·현장 핵심 일정 및 재고 1분 전화 확인' : '이번 미션에서는 외부 전화 확인 불필요',
-        prompt: isNeedPickle
-          ? `[전화 대본 — 목표: ${topic}]\n안녕하세요, 담당자님. 이번 주 진행 예정인 건 관련해서 3가지만 빠르게 확인차 연락드렸습니다.\n1) 이번 주 금요일까지 확보 가능한 수량(또는 예약 가능 시간대)이 어떻게 될까요?\n2) 긴급 추가 요청 시 마감 시간과 단가 변동이 있는지 궁금합니다.\n3) 최종 확정 회신은 오늘 오후 몇 시까지 드리면 될까요?\n\n[확인 후 기록 항목]\n- 담당자 성함 / 확정 수량·일정 / 특이사항`
-          : ''
-      },
-      claude: {
-        needed: true,
-        task_summary: 'SNS 발행 원고 톤앤매너 다듬기 및 첫 문장 후킹 강화 (1회성)',
-        prompt: `아래 SNS 초안을 담백하고 세련된 브랜드 톤으로 다듬어줘. 불필요한 설명 없이 [인스타 캡션]과 [쓰레드 타래] 최종본만 바로 출력해.\n\n[조건]\n- 과장된 감탄사("대박", "강추") 제거, 첫 2줄에서 시선 끌기\n- 인스타그램: 가독성 좋은 줄바꿈 + 관련 해시태그 6개\n- 쓰레드: 대화체 3연속 타래 (각 180자 이내)\n\n[미션 및 초안]\n주제: ${topic}\n초안: 이번 주 새롭게 준비한 소식을 공개합니다. 오래 테스트하며 디테일을 다듬었고 한정 수량으로 먼저 선보입니다. 주말 방문 전 일정 참고해 주세요.`
-      },
-      muse: {
-        needed: true,
-        task_type: 'sns_publish',
-        platforms: ['instagram', 'threads'],
-        prompt: `[인스타그램 캡션]\n기다리던 이번 주 새 소식, 드디어 꺼내놓습니다.\n\n수차례 테스트 끝에 가장 균형 잡힌 조합으로 완성했어요.\n이번 주말부터 한정 수량으로 먼저 만나보실 수 있습니다.\n\n• 주제: ${topic}\n• 포인트: 디테일에 집중한 첫 공개\n• 안내: 프로필 링크에서 상세 일정 확인\n\n#신메뉴 #주말추천 #브랜드기록 #한정수량 #오픈소식 #로컬트렌드\n\n---\n\n[쓰레드 3연속 타래]\n1/3 이번 주 내내 이것만 붙잡고 테스트했습니다. "${topic}" 준비하면서 가장 고민했던 한 가지를 공유해볼게요.\n\n2/3 화려한 설명보다 딱 첫 경험이 기억에 남게 만들고 싶었어요. 불필요한 요소는 덜어내고 핵심 디테일에 집중했습니다.\n\n3/3 이번 주말 첫 공개합니다. 혹시 가장 기대되는 포인트나 궁금한 점이 있다면 답글로 남겨주세요!`,
-        media_guide: '• 인스타 메인(4:5 세로): 자연광이 들어오는 창가에서 피사체 질감이 살아나는 클로즈업 1컷 (텍스트 오버레이 없음)\n• 인스타 2~3번 슬라이드: 준비 과정 디테일 컷 + 핵심 일정 미니멀 타이포 카드\n• 쓰레드 첨부: 현장감이 느껴지는 3~5초 무보정 숏클립 또는 비하인드 스냅 1장'
-      },
-      gpt: {
-        needed: true,
-        task_summary: '최신 트렌드 키워드·경쟁 사례 5개 웹 검색 요약',
-        prompt: `다음 주제와 관련해 최근 3개월 한국 시장(인스타그램·쓰레드 중심)에서 반응이 좋은 트렌드 키워드 8개와 참고할 만한 유사 캠페인 사례 3가지를 웹 검색으로 찾아 표로 정리해줘.\n\n주제: ${topic}\n출력 형식: 1) 추천 키워드/해시태그 8개 (이유 한 줄씩) 2) 벤치마크 사례 3개 (후킹 문구 특징 중심)`
-      },
-      antigravity: {
-        needed: isNeedAntigravity,
-        task_summary: isNeedAntigravity
-          ? '웹앱/랜딩페이지 핵심 UI 수정, 반응형 검수 및 배포'
-          : '개발·코딩·웹페이지 제작이 필요 없는 업무',
-        prompt: isNeedAntigravity
-          ? `[안티그래비티 개발 지시서 — 목표: ${topic}]\n1. 작업 범위:\n   - 메인 히어로 섹션에 런칭 핵심 메시지와 CTA 버튼(대기자 등록 / 체험하기) 반영\n   - 가격·주요 기능 비교 섹션의 모바일(390px) 반응형 레이아웃 점검 및 수정\n   - Open Graph(OG) 메타 태그 및 공유 미리보기 타이틀 최신화\n2. 검증 기준:\n   - 데스크톱/모바일 뷰포트에서 콘솔 에러 0건 및 가로 스크롤 없음 확인\n3. 산출물:\n   - 변경 사항 요약 및 배포 URL 회신`
-          : ''
-      }
-    });
-
+    project.dispatch = buildDemoDispatchForTranscript(topic, project.messages);
     project.dispatched = true;
     project.isDemoSession = true;
     project.museHandoffApplied = false;
@@ -900,18 +1403,25 @@
   }
 
   /* ------------------------------------------------------------------------
-     Meeting Controller
+     Meeting Controller & Interactive Director Chat
      ------------------------------------------------------------------------ */
   async function startMeeting({ demo = false } = {}) {
     if (isRunningMeeting) return;
 
     let mission = el.missionInput.value.trim();
+    const attachedMissionImages = [...pendingMissionImages];
+
+    if (!mission && attachedMissionImages.length > 0) {
+      mission = `첨부한 이미지(${attachedMissionImages.length}장)를 분석하고 실행 계획을 세워주세요`;
+      el.missionInput.value = mission;
+    }
+
     if (!mission) {
       if (demo) {
         mission = '가을 신메뉴 말차 라떼 출시: 인스타·쓰레드 홍보 콘텐츠 제작, 인근 로스터리 원두 재고 전화 확인, 트렌드 키워드 리서치';
         el.missionInput.value = mission;
       } else {
-        showToast('먼저 상단 목표 입력창에 오늘 처리할 업무나 주제를 입력해 주세요.', 'warning');
+        showToast('먼저 상단 목표 입력창에 오늘 처리할 업무나 주제를 입력하거나 이미지를 첨부해 주세요.', 'warning');
         el.missionInput.focus();
         return;
       }
@@ -925,10 +1435,14 @@
 
     const turns = Number(el.turnsSelect.value) || 3;
 
-    // Reset current session for new meeting
+    // Reset current session for new meeting, moving staged mission images in
+    pendingMissionImages = [];
+    pendingChatImages = [];
+    storageQuotaWarned = false;
     project = {
       ...createEmptyProject(),
       mission,
+      missionImages: attachedMissionImages,
       turns,
       isDemoSession: demo
     };
@@ -941,6 +1455,7 @@
     updateRunningControls(true);
     el.meetingProgressWrap.classList.remove('hidden');
 
+    let wasAborted = false;
     try {
       if (demo) {
         await runDemoMeeting(mission, turns, meetingAbortController.signal);
@@ -956,11 +1471,205 @@
     } catch (err) {
       clearSpeakingState();
       if (err.name === 'AbortError') {
-        updateMeetingStatusBadge('중지됨', 'pill--neutral');
-        showToast('자율 회의를 중지했습니다.', 'info');
+        wasAborted = true;
+        updateMeetingStatusBadge('중단됨 · 입력 가능', 'pill--neutral');
+        showToast('회의를 중단했습니다. 지금까지의 기록을 바탕으로 바로 의견을 입력할 수 있습니다.', 'info', 4200);
       } else {
         updateMeetingStatusBadge('오류 발생', 'pill--neutral');
-        showToast(err.message || '회의 진행 중 오류가 발생했습니다.', 'error', 5000);
+        showToast(err.message || '회의 진행 중 오류가 발생했습니다.', 'error', 5500);
+      }
+    } finally {
+      isRunningMeeting = false;
+      meetingAbortController = null;
+      updateRunningControls(false);
+      if (wasAborted) {
+        el.chatInput.focus();
+      }
+    }
+  }
+
+  async function handleUserChatSubmit() {
+    if (isRunningMeeting) return;
+
+    const text = el.chatInput.value.trim();
+    const attachedImages = [...pendingChatImages];
+    if (!text && !attachedImages.length) {
+      el.chatInput.focus();
+      return;
+    }
+
+    const useDemo = !settings.apiKey.trim() && project.isDemoSession;
+    if (!useDemo && !settings.apiKey.trim()) {
+      showToast('AI 응답을 받으려면 [API 설정]에 Gemini API 키를 입력하거나, 먼저 [데모 체험]을 실행해 주세요.', 'warning', 4500);
+      openModal('api-modal');
+      return;
+    }
+
+    const target = selectedChatTarget;
+    if (!project.mission.trim() && el.missionInput.value.trim()) {
+      project.mission = el.missionInput.value.trim();
+    }
+
+    const displayContent = text || `[이미지 ${attachedImages.length}장 첨부]`;
+
+    // Immediately persist & render user message (with compressed images)
+    const userMsg = {
+      role: 'user',
+      personaId: 'user',
+      personaName: '나 (총괄)',
+      personaRole: '총괄',
+      target,
+      content: displayContent,
+      images: attachedImages,
+      timestamp: new Date().toISOString()
+    };
+
+    pendingChatImages = [];
+    renderStagedPreviews('chat');
+
+    project.messages.push(userMsg);
+    saveProject();
+    appendMessageToFeed(userMsg);
+
+    el.chatInput.value = '';
+    autoResizeChatInput();
+
+    const speakers = target === 'all' ? ['planner', 'reviewer', 'lead'] : [target];
+    const sessionImages = collectSessionImages();
+
+    isRunningMeeting = true;
+    meetingAbortController = new AbortController();
+    updateRunningControls(true);
+    el.meetingProgressWrap.classList.remove('hidden');
+
+    let wasAborted = false;
+    try {
+      for (let i = 0; i < speakers.length; i++) {
+        const personaId = speakers[i];
+        const persona = PERSONAS[personaId];
+        const stageText =
+          target === 'all'
+            ? `총괄 의견을 반영해 추가 토론 중 (${i + 1}/${speakers.length})…`
+            : '총괄 의견에 대해 답변 작성 중…';
+
+        setSpeakingState(personaId, stageText);
+        updateMeetingProgress(
+          i,
+          speakers.length,
+          `${persona.name} 응답 중 (${i + 1}/${speakers.length})`
+        );
+
+        let replyText;
+        if (useDemo) {
+          await sleep(600, meetingAbortController.signal);
+          const demoPromptContext = attachedImages.length
+            ? `${displayContent} (첨부 이미지 ${attachedImages.length}장 분석 포함)`
+            : displayContent;
+          replyText = buildDemoFollowupReply({ personaId, userText: demoPromptContext, target });
+        } else {
+          replyText = await callGemini({
+            systemInstruction: persona.systemPrompt,
+            userPrompt: buildFollowupPrompt({
+              mission: project.mission,
+              personaId,
+              target,
+              history: project.messages
+            }),
+            images: sessionImages,
+            temperature: personaId === 'lead' ? 0.55 : 0.72,
+            signal: meetingAbortController.signal
+          });
+        }
+
+        const aiMsg = {
+          isFollowup: true,
+          personaId,
+          personaName: persona.name,
+          personaRole: persona.role,
+          content: replyText,
+          timestamp: new Date().toISOString()
+        };
+
+        project.messages.push(aiMsg);
+        saveProject();
+        appendMessageToFeed(aiMsg);
+      }
+
+      clearSpeakingState();
+      updateMeetingProgress(speakers.length, speakers.length, '추가 응답 완료');
+      updateMeetingStatusBadge(target === 'all' ? '추가 토론 완료' : `${PERSONAS[target].name} 응답 완료`, 'pill--done');
+    } catch (err) {
+      clearSpeakingState();
+      if (err.name === 'AbortError') {
+        wasAborted = true;
+        updateMeetingStatusBadge('중단됨 · 입력 가능', 'pill--neutral');
+        showToast('응답을 중단했습니다. 이어서 의견을 입력하거나 지시서를 재배포할 수 있습니다.', 'info', 4000);
+      } else {
+        updateMeetingStatusBadge('오류 발생', 'pill--neutral');
+        showToast(err.message || 'AI 응답 생성 중 오류가 발생했습니다.', 'error', 5500);
+      }
+    } finally {
+      isRunningMeeting = false;
+      meetingAbortController = null;
+      updateRunningControls(false);
+      el.chatInput.focus();
+      if (!wasAborted) {
+        updateComposerControls();
+      }
+    }
+  }
+
+  async function redispatchExternalExperts() {
+    if (isRunningMeeting) return;
+    if (!project.messages.length) {
+      showToast('재배포할 회의 기록이 없습니다. 먼저 회의를 진행하거나 의견을 입력해 주세요.', 'warning');
+      return;
+    }
+
+    const useDemo = !settings.apiKey.trim() && project.isDemoSession;
+    if (!useDemo && !settings.apiKey.trim()) {
+      showToast('지시서 재배포를 위해 [API 설정]에서 Gemini API 키를 입력해 주세요.', 'warning');
+      openModal('api-modal');
+      return;
+    }
+
+    isRunningMeeting = true;
+    meetingAbortController = new AbortController();
+    updateRunningControls(true);
+    el.meetingProgressWrap.classList.remove('hidden');
+
+    try {
+      setSpeakingState('lead', '총괄 의견이 포함된 전체 회의를 바탕으로 5개 외부 지시서를 재배포 중…');
+      updateMeetingProgress(1, 2, '외부 전문가 지시서 재배포 중');
+
+      if (useDemo) {
+        await sleep(650, meetingAbortController.signal);
+        // Update dispatch ONLY; keep project.results completely intact
+        project.dispatch = buildDemoDispatchForTranscript(project.mission, project.messages);
+        project.dispatched = true;
+        project.museHandoffApplied = false;
+        saveProject();
+      } else {
+        await dispatchExpertsWithGemini({
+          mission: project.mission,
+          signal: meetingAbortController.signal
+        });
+      }
+
+      clearSpeakingState();
+      updateMeetingProgress(2, 2, '지시서 재배포 완료');
+      updateMeetingStatusBadge('재배포 완료', 'pill--done');
+      renderBridgeCards({ applyAutoCollapse: true });
+      appendDispatchNoticeToFeed({ isRedispatch: true });
+      showToast('최신 회의 내용을 반영해 외부 전문가 지시서를 재배포했습니다. (기존 입력 결과·메모 유지됨)', 'success', 4500);
+    } catch (err) {
+      clearSpeakingState();
+      if (err.name === 'AbortError') {
+        updateMeetingStatusBadge('중단됨 · 입력 가능', 'pill--neutral');
+        showToast('지시서 재배포를 중단했습니다.', 'info');
+      } else {
+        updateMeetingStatusBadge('오류 발생', 'pill--neutral');
+        showToast(err.message || '지시서 재배포 중 오류가 발생했습니다.', 'error', 5500);
       }
     } finally {
       isRunningMeeting = false;
@@ -975,14 +1684,32 @@
     }
   }
 
+  function updateComposerControls() {
+    const hasMessages = project.messages.length > 0;
+    el.redispatchBtn.disabled = isRunningMeeting || !hasMessages;
+    el.chatInput.disabled = isRunningMeeting;
+    el.chatSendBtn.disabled = isRunningMeeting;
+    el.chatAttachBtn.disabled = isRunningMeeting;
+    el.chatTargetChips.forEach((chip) => {
+      chip.disabled = isRunningMeeting;
+    });
+  }
+
   function updateRunningControls(running) {
     el.startMeetingBtn.classList.toggle('hidden', running);
     el.stopMeetingBtn.classList.toggle('hidden', !running);
     el.demoMeetingBtn.disabled = running;
     el.missionInput.disabled = running;
+    el.missionAttachBtn.disabled = running;
     el.turnsSelect.disabled = running;
     el.resetProjectBtn.disabled = running;
     el.synthesizeBtn.disabled = running;
+    updateComposerControls();
+  }
+
+  function autoResizeChatInput() {
+    el.chatInput.style.height = 'auto';
+    el.chatInput.style.height = `${Math.min(el.chatInput.scrollHeight, 120)}px`;
   }
 
   /* ------------------------------------------------------------------------
@@ -1031,7 +1758,7 @@
           '4. ## 3. 외부 전문가 취합 결과 — 피클(전화/확인), 클로드(검수), 뮤즈(발행/URL), GPT(리서치), 안티그래비티(개발/배포 URL/작업 메모)별로 입력된 결과 정리 (미입력 항목은 "미진행/추후 확인 필요"로 정직하게 표기)',
           '5. ## 4. 다음 액션 체크리스트 — 남은 체크 항목을 `- [ ]` 체크박스로 정리',
           '',
-          '규칙: 없는 사실을 지어내지 말고, 사용자가 붙여넣은 결과를 최우선 근거로 반영하세요.'
+          '규칙: 없는 사실을 지어내지 말고, 사용자가 붙여넣은 결과와 첨부 이미지 분석 내용을 최우선 근거로 반영하세요.'
         ].join('\n');
 
         const userPrompt = [
@@ -1048,6 +1775,7 @@
         markdownReport = await callGemini({
           systemInstruction: systemPrompt,
           userPrompt,
+          images: collectSessionImages(),
           temperature: 0.45
         });
       }
@@ -1183,9 +1911,12 @@
     renderHeaderStatus();
     el.missionInput.value = project.mission;
     el.turnsSelect.value = String(project.turns || 3);
+    renderStagedPreviews('mission');
+    renderStagedPreviews('chat');
     renderMeetingFeed();
     renderBridgeCards({ applyAutoCollapse: project.dispatched });
     el.viewReportBtn.classList.toggle('hidden', !project.finalReport);
+    updateComposerControls();
     refreshIcons();
   }
 
@@ -1226,10 +1957,27 @@
     el.typingIndicator.classList.add('hidden');
   }
 
+  function createMissionBannerElement() {
+    const banner = document.createElement('div');
+    banner.className = 'mission-banner';
+    banner.innerHTML = `
+      <div class="mission-banner__top">
+        <span class="mission-banner__label">미션</span>
+        <div class="mission-banner__text"></div>
+      </div>
+    `;
+    banner.querySelector('.mission-banner__text').textContent = project.mission;
+    const imgStrip = createImageStripElement(project.missionImages);
+    if (imgStrip) {
+      banner.appendChild(imgStrip);
+    }
+    return banner;
+  }
+
   function renderMeetingFeed() {
     el.meetingMessages.innerHTML = '';
 
-    if (!project.messages.length) {
+    if (!project.messages.length && !(project.missionImages && project.missionImages.length)) {
       el.meetingEmpty.classList.remove('hidden');
       el.meetingProgressWrap.classList.add('hidden');
       updateMeetingStatusBadge('대기 중', 'pill--neutral');
@@ -1238,15 +1986,8 @@
 
     el.meetingEmpty.classList.add('hidden');
 
-    if (project.mission) {
-      const banner = document.createElement('div');
-      banner.className = 'mission-banner';
-      banner.innerHTML = `
-        <span class="mission-banner__label">미션</span>
-        <div class="mission-banner__text"></div>
-      `;
-      banner.querySelector('.mission-banner__text').textContent = project.mission;
-      el.meetingMessages.appendChild(banner);
+    if (project.mission || (project.missionImages && project.missionImages.length)) {
+      el.meetingMessages.appendChild(createMissionBannerElement());
     }
 
     project.messages.forEach((msg) => appendMessageToFeed(msg, { skipScroll: true }));
@@ -1254,7 +1995,7 @@
     if (project.dispatched) {
       appendDispatchNoticeToFeed({ skipScroll: true });
       updateMeetingStatusBadge(project.isDemoSession ? '데모 완료' : '회의 완료', 'pill--done');
-    } else {
+    } else if (project.messages.length) {
       updateMeetingStatusBadge('진행 기록', 'pill--neutral');
     }
 
@@ -1265,38 +2006,65 @@
     el.meetingEmpty.classList.add('hidden');
 
     // Ensure mission banner exists on first message
-    if (!el.meetingMessages.querySelector('.mission-banner') && project.mission) {
-      const banner = document.createElement('div');
-      banner.className = 'mission-banner';
-      banner.innerHTML = `
-        <span class="mission-banner__label">미션</span>
-        <div class="mission-banner__text"></div>
-      `;
-      banner.querySelector('.mission-banner__text').textContent = project.mission;
-      el.meetingMessages.appendChild(banner);
+    if (!el.meetingMessages.querySelector('.mission-banner') && (project.mission || (project.missionImages && project.missionImages.length))) {
+      el.meetingMessages.appendChild(createMissionBannerElement());
     }
 
-    const persona = PERSONAS[msg.personaId] || PERSONAS.planner;
     const card = document.createElement('article');
-    card.className = 'msg-card';
-    card.innerHTML = `
-      <div class="msg-avatar msg-avatar--${persona.id}" aria-hidden="true">
-        <i data-lucide="${persona.icon}"></i>
-      </div>
-      <div class="msg-bubble">
-        <div class="msg-bubble__header">
-          <div class="msg-bubble__who">
-            <span class="msg-bubble__name msg-bubble__name--${persona.id}">${persona.name}</span>
-            <span class="msg-bubble__role">${persona.role}</span>
-          </div>
-          <span class="msg-bubble__turn">턴 ${msg.turn}/${msg.totalTurns} · ${formatTime(msg.timestamp)}</span>
-        </div>
-        <div class="msg-bubble__content"></div>
-      </div>
-    `;
 
-    card.querySelector('.msg-bubble__content').innerHTML = renderMarkdownSafe(msg.content);
+    if (msg.role === 'user' || msg.personaId === 'user') {
+      const targetKey = msg.target || 'all';
+      const targetLabel = CHAT_TARGET_LABELS[targetKey] || '전체 토론';
+      const targetModifier = targetKey !== 'all' ? ` user-target-pill--${targetKey}` : '';
+
+      card.className = 'msg-card msg-card--user';
+      card.innerHTML = `
+        <div class="msg-avatar msg-avatar--user" aria-hidden="true">
+          <i data-lucide="user"></i>
+        </div>
+        <div class="msg-bubble msg-bubble--user">
+          <div class="msg-bubble__header">
+            <div class="msg-bubble__who">
+              <span class="user-role-badge">나 (총괄)</span>
+              <span class="user-target-pill${targetModifier}">${targetLabel}</span>
+            </div>
+            <span class="msg-bubble__turn">${formatTime(msg.timestamp)}</span>
+          </div>
+          <div class="msg-bubble__content"></div>
+        </div>
+      `;
+      card.querySelector('.msg-bubble__content').textContent = msg.content;
+      const imgStrip = createImageStripElement(msg.images);
+      if (imgStrip) {
+        card.querySelector('.msg-bubble--user').appendChild(imgStrip);
+      }
+    } else {
+      const persona = PERSONAS[msg.personaId] || PERSONAS.planner;
+      const metaLabel = msg.isFollowup
+        ? `추가 응답 · ${formatTime(msg.timestamp)}`
+        : `턴 ${msg.turn}/${msg.totalTurns} · ${formatTime(msg.timestamp)}`;
+
+      card.className = 'msg-card';
+      card.innerHTML = `
+        <div class="msg-avatar msg-avatar--${persona.id}" aria-hidden="true">
+          <i data-lucide="${persona.icon}"></i>
+        </div>
+        <div class="msg-bubble">
+          <div class="msg-bubble__header">
+            <div class="msg-bubble__who">
+              <span class="msg-bubble__name msg-bubble__name--${persona.id}">${persona.name}</span>
+              <span class="msg-bubble__role">${persona.role}</span>
+            </div>
+            <span class="msg-bubble__turn">${metaLabel}</span>
+          </div>
+          <div class="msg-bubble__content"></div>
+        </div>
+      `;
+      card.querySelector('.msg-bubble__content').innerHTML = renderMarkdownSafe(msg.content);
+    }
+
     el.meetingMessages.appendChild(card);
+    updateComposerControls();
     refreshIcons();
 
     if (!skipScroll) {
@@ -1304,18 +2072,23 @@
     }
   }
 
-  function appendDispatchNoticeToFeed({ skipScroll = false } = {}) {
-    if (el.meetingMessages.querySelector('.dispatch-notice')) return;
+  function appendDispatchNoticeToFeed({ skipScroll = false, isRedispatch = false } = {}) {
+    if (!isRedispatch && el.meetingMessages.querySelector('.dispatch-notice')) return;
     const activeCount = EXPERT_KEYS.filter(
       (k) => project.dispatch[k]?.needed
     ).length;
 
     const notice = document.createElement('div');
     notice.className = 'dispatch-notice';
-    notice.innerHTML = `
-      <i data-lucide="check-circle-2" aria-hidden="true"></i>
-      <span>팀장이 외부 전문가 <strong>${activeCount}곳</strong>에 맞춤형 지시서를 배분했습니다. 우측 브릿지 패널에서 실행 후 결과를 붙여넣어 주세요.</span>
-    `;
+    notice.innerHTML = isRedispatch
+      ? `
+        <i data-lucide="refresh-cw" aria-hidden="true"></i>
+        <span>총괄 의견을 반영해 외부 전문가 <strong>${activeCount}곳</strong>의 지시서를 재배포했습니다. 기존 입력 결과·메모는 유지되었습니다.</span>
+      `
+      : `
+        <i data-lucide="check-circle-2" aria-hidden="true"></i>
+        <span>팀장이 외부 전문가 <strong>${activeCount}곳</strong>에 맞춤형 지시서를 배분했습니다. 우측 브릿지 패널에서 실행 후 결과를 붙여넣어 주세요.</span>
+      `;
     el.meetingMessages.appendChild(notice);
     refreshIcons();
 
@@ -1335,6 +2108,7 @@
      ------------------------------------------------------------------------ */
   function renderBridgeCards({ applyAutoCollapse = false } = {}) {
     let activeCount = 0;
+    const showImageNotice = hasAnyProjectImages();
 
     EXPERT_KEYS.forEach((key) => {
       const data = project.dispatch[key];
@@ -1343,9 +2117,14 @@
       const summaryEl = el.summaries[key];
       const promptEl = el.prompts[key];
       const resultEl = el.results[key];
+      const imageNoticeEl = el.imageNotices[key];
 
       promptEl.value = data.prompt || '';
       resultEl.value = project.results[key] || '';
+
+      if (imageNoticeEl) {
+        imageNoticeEl.classList.toggle('hidden', !(project.dispatched && data.needed && showImageNotice));
+      }
 
       if (key === 'muse') {
         el.museMediaGuide.value = data.media_guide || '';
@@ -1605,6 +2384,20 @@
       saveProject();
     });
 
+    el.missionInput.addEventListener('paste', (e) => handlePasteImages(e, 'mission'));
+
+    el.missionAttachBtn.addEventListener('click', () => {
+      if (isRunningMeeting) return;
+      el.missionFileInput.click();
+    });
+
+    el.missionFileInput.addEventListener('change', async () => {
+      if (el.missionFileInput.files && el.missionFileInput.files.length) {
+        await addFilesToStaged('mission', el.missionFileInput.files);
+        el.missionFileInput.value = '';
+      }
+    });
+
     el.turnsSelect.addEventListener('change', () => {
       project.turns = Number(el.turnsSelect.value) || 3;
       saveProject();
@@ -1622,18 +2415,69 @@
       });
     });
 
+    // Meeting Room Director Chat: Target Chips
+    el.chatTargetChips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        if (isRunningMeeting) return;
+        selectedChatTarget = chip.dataset.target || 'all';
+        el.chatTargetChips.forEach((c) => {
+          const active = c === chip;
+          c.classList.toggle('is-active', active);
+          c.setAttribute('aria-checked', String(active));
+        });
+        el.chatInput.focus();
+      });
+    });
+
+    // Meeting Room Director Chat: Form Submit, Paste, Attach & Enter/Shift+Enter
+    el.chatForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      handleUserChatSubmit();
+    });
+
+    el.chatInput.addEventListener('input', autoResizeChatInput);
+    el.chatInput.addEventListener('paste', (e) => handlePasteImages(e, 'chat'));
+
+    el.chatAttachBtn.addEventListener('click', () => {
+      if (isRunningMeeting) return;
+      el.chatFileInput.click();
+    });
+
+    el.chatFileInput.addEventListener('change', async () => {
+      if (el.chatFileInput.files && el.chatFileInput.files.length) {
+        await addFilesToStaged('chat', el.chatFileInput.files);
+        el.chatFileInput.value = '';
+      }
+    });
+
+    el.chatInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        handleUserChatSubmit();
+      }
+    });
+
+    // External Experts Redispatch
+    el.redispatchBtn.addEventListener('click', redispatchExternalExperts);
+
     // Reset Project
     el.resetProjectBtn.addEventListener('click', () => {
       if (isRunningMeeting) return;
       const hasData =
         project.mission.trim() ||
         project.messages.length > 0 ||
+        project.missionImages.length > 0 ||
+        pendingMissionImages.length > 0 ||
+        pendingChatImages.length > 0 ||
         Object.values(project.results).some((v) => v.trim());
 
       if (hasData && !window.confirm('현재 회의록과 외부 전문가 카드 내용을 모두 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)')) {
         return;
       }
 
+      pendingMissionImages = [];
+      pendingChatImages = [];
+      storageQuotaWarned = false;
       project = createEmptyProject();
       saveProject();
       renderAll();
@@ -1868,7 +2712,7 @@
       btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
     });
 
-    [el.apiModal, el.reportModal].forEach((backdrop) => {
+    [el.apiModal, el.reportModal, el.imageLightboxModal].forEach((backdrop) => {
       backdrop.addEventListener('click', (e) => {
         if (e.target === backdrop) backdrop.classList.add('hidden');
       });
@@ -1878,6 +2722,7 @@
       if (e.key === 'Escape') {
         closeModal('api-modal');
         closeModal('report-modal');
+        closeModal('image-lightbox-modal');
       }
     });
   }
