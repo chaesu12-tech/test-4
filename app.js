@@ -592,15 +592,32 @@
     };
   }
 
-  function hasMeaningfulProjectContent(proj) {
+  function hasMeaningfulContent(proj) {
     if (!proj || typeof proj !== 'object') return false;
-    return Boolean(
-      (proj.mission && proj.mission.trim()) ||
-      (Array.isArray(proj.messages) && proj.messages.length > 0) ||
+    const hasMission = typeof proj.mission === 'string' && proj.mission.trim().length > 0;
+    const hasMessages = Array.isArray(proj.messages) && proj.messages.length > 0;
+    const hasImages =
       (Array.isArray(proj.missionImages) && proj.missionImages.length > 0) ||
-      (proj.finalReport && proj.finalReport.trim()) ||
-      EXPERT_KEYS.some((k) => proj.results && typeof proj.results[k] === 'string' && proj.results[k].trim())
+      (Array.isArray(proj.messages) &&
+        proj.messages.some((m) => m && Array.isArray(m.images) && m.images.length > 0));
+    const hasCardResults = EXPERT_KEYS.some(
+      (k) => proj.results && typeof proj.results[k] === 'string' && proj.results[k].trim().length > 0
     );
+    const hasFinalReport = typeof proj.finalReport === 'string' && proj.finalReport.trim().length > 0;
+
+    return hasMission || hasMessages || hasImages || hasCardResults || hasFinalReport;
+  }
+
+  // True only when a session has actual meeting/dispatch/result/report progress beyond a draft mission input
+  function hasStartedWork(proj) {
+    if (!proj || typeof proj !== 'object') return false;
+    const hasMessages = Array.isArray(proj.messages) && proj.messages.length > 0;
+    const hasDispatched = Boolean(proj.dispatched);
+    const hasCardResults = EXPERT_KEYS.some(
+      (k) => proj.results && typeof proj.results[k] === 'string' && proj.results[k].trim().length > 0
+    );
+    const hasFinalReport = typeof proj.finalReport === 'string' && proj.finalReport.trim().length > 0;
+    return hasMessages || hasDispatched || hasCardResults || hasFinalReport;
   }
 
   function findLegacyProjectKeys() {
@@ -723,7 +740,7 @@
         const parsed = JSON.parse(legacyRaw);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const migrated = safeMergeProject(parsed);
-          if (hasMeaningfulProjectContent(migrated)) {
+          if (hasMeaningfulContent(migrated)) {
             startupNotifications.push({
               type: 'success',
               duration: 5000,
@@ -740,16 +757,75 @@
     return createEmptyProject();
   }
 
+  function cleanHistoryArray(rawList) {
+    if (!Array.isArray(rawList)) return { list: [], changed: false };
+    let changed = false;
+    const byId = new Map();
+
+    rawList.forEach((raw) => {
+      const merged = safeMergeProject(raw);
+      if (!hasMeaningfulContent(merged)) {
+        changed = true;
+        return;
+      }
+      const existing = byId.get(merged.id);
+      if (!existing) {
+        byId.set(merged.id, merged);
+      } else {
+        changed = true;
+        const existingTs = new Date(existing.updatedAt || 0).getTime();
+        const candidateTs = new Date(merged.updatedAt || 0).getTime();
+        if (candidateTs >= existingTs) {
+          byId.set(merged.id, merged);
+        }
+      }
+    });
+
+    const list = Array.from(byId.values())
+      .sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0))
+      .slice(0, MAX_HISTORY_ITEMS);
+
+    if (list.length !== rawList.length) changed = true;
+    return { list, changed };
+  }
+
+  function sanitizeHistoryList({ persist = false } = {}) {
+    const { list, changed } = cleanHistoryArray(historyList);
+    if (changed) {
+      historyList = list;
+      if (persist) {
+        saveHistoryToLocalStorage();
+      }
+      updateHistoryCountBadge();
+    }
+
+    if (lastResetSnapshot && !hasMeaningfulContent(lastResetSnapshot)) {
+      lastResetSnapshot = null;
+      if (persist) {
+        try {
+          localStorage.removeItem(STORAGE_KEYS.LAST_RESET);
+        } catch (_) {
+          // Ignore storage removal errors
+        }
+      }
+    }
+
+    return changed;
+  }
+
   function loadHistoryList() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.HISTORY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          return parsed
-            .map((item) => safeMergeProject(item))
-            .filter((item) => hasMeaningfulProjectContent(item))
-            .slice(0, MAX_HISTORY_ITEMS);
+          const { list, changed } = cleanHistoryArray(parsed);
+          // Safely persist cleaned list if empty/duplicate entries were stripped
+          if (changed) {
+            const textOnly = list.map((item) => stripImagesForStorage(item));
+            safeSetLocalStorage(STORAGE_KEYS.HISTORY, JSON.stringify(textOnly));
+          }
+          return list;
         }
       }
     } catch (_) {
@@ -765,9 +841,10 @@
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
           const merged = safeMergeProject(parsed);
-          if (hasMeaningfulProjectContent(merged)) {
+          if (hasMeaningfulContent(merged)) {
             return {
               ...merged,
+              originalId: typeof parsed.originalId === 'string' && parsed.originalId ? parsed.originalId : merged.id,
               resetAt: typeof parsed.resetAt === 'string' ? parsed.resetAt : merged.updatedAt
             };
           }
@@ -809,6 +886,7 @@
 
   function saveHistoryToLocalStorage() {
     const textOnlyList = historyList
+      .filter((item) => hasMeaningfulContent(item))
       .slice(0, MAX_HISTORY_ITEMS)
       .map((item) => stripImagesForStorage(item));
 
@@ -825,7 +903,7 @@
   }
 
   function upsertHistory(proj, { persistToIDB = true } = {}) {
-    if (!hasMeaningfulProjectContent(proj)) return;
+    if (!hasMeaningfulContent(proj)) return;
 
     const textSnapshot = stripImagesForStorage({
       ...proj,
@@ -839,10 +917,10 @@
       historyList.unshift(textSnapshot);
     }
 
-    historyList.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
-    if (historyList.length > MAX_HISTORY_ITEMS) {
-      historyList = historyList.slice(0, MAX_HISTORY_ITEMS);
-    }
+    historyList = historyList
+      .filter((item) => hasMeaningfulContent(item))
+      .sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0))
+      .slice(0, MAX_HISTORY_ITEMS);
 
     saveHistoryToLocalStorage();
     if (persistToIDB) {
@@ -852,9 +930,9 @@
   }
 
   function saveLastResetSnapshot(proj) {
-    if (!hasMeaningfulProjectContent(proj)) return;
+    if (!hasMeaningfulContent(proj)) return;
     const resetAt = new Date().toISOString();
-    const fullSnapshot = { ...proj, resetAt };
+    const fullSnapshot = { ...proj, originalId: proj.id, resetAt };
     lastResetSnapshot = stripImagesForStorage(fullSnapshot);
 
     safeSetLocalStorage(STORAGE_KEYS.LAST_RESET, JSON.stringify(lastResetSnapshot));
@@ -862,8 +940,9 @@
   }
 
   function archiveCurrentBeforeReplace({ markAsReset = false } = {}) {
-    if (!hasMeaningfulProjectContent(project)) return;
+    if (!hasMeaningfulContent(project)) return;
     project.updatedAt = new Date().toISOString();
+    // Upsert by existing project.id (never duplicates an already-archived project)
     upsertHistory(project, { persistToIDB: true });
     if (markAsReset) {
       saveLastResetSnapshot(project);
@@ -874,10 +953,14 @@
     project.schemaVersion = SCHEMA_VERSION;
     project.updatedAt = new Date().toISOString();
 
-    // 1. Async write full project (including Base64 images) to IndexedDB
-    ProjectIDB.put(project);
+    const meaningful = hasMeaningfulContent(project);
 
-    // 2. Sync write to localStorage: offload large images so text conversations ALWAYS persist cleanly
+    // 1. Only persist meaningful projects to IndexedDB (keep empty fresh sessions in memory only)
+    if (meaningful) {
+      ProjectIDB.put(project);
+    }
+
+    // 2. Sync active project slot to localStorage (quota-safe fallback keeps text intact)
     const fullJson = JSON.stringify(project);
     const shouldStripFirst = fullJson.length > LOCAL_STORAGE_IMAGE_SOFT_LIMIT && idbAvailable;
 
@@ -906,9 +989,18 @@
       }
     }
 
-    // 3. Keep history archive automatically updated
-    if (!skipHistory && hasMeaningfulProjectContent(project)) {
-      upsertHistory(project, { persistToIDB: false });
+    // 3. Upsert into history ONLY when project has meaningful content; prune if emptied back to blank
+    if (!skipHistory) {
+      if (meaningful) {
+        upsertHistory(project, { persistToIDB: false });
+      } else if (historyList.some((item) => item.id === project.id)) {
+        historyList = historyList.filter((item) => item.id !== project.id);
+        saveHistoryToLocalStorage();
+        if (idbAvailable) {
+          ProjectIDB.del(project.id);
+        }
+        updateHistoryCountBadge();
+      }
     }
   }
 
@@ -949,6 +1041,8 @@
   }
 
   async function hydrateFromIndexedDB() {
+    sanitizeHistoryList({ persist: true });
+
     try {
       await ProjectIDB.open();
       idbAvailable = true;
@@ -960,7 +1054,7 @@
     if (!idbAvailable) return;
 
     // Hydrate full images for active project if localStorage only stored stripped metadata
-    if (hasMeaningfulProjectContent(project)) {
+    if (hasMeaningfulContent(project)) {
       const idbActive = await ProjectIDB.get(project.id);
       if (idbActive && mergeHydratedImages(project, idbActive)) {
         renderMeetingFeed();
@@ -972,7 +1066,7 @@
     }
 
     // Seed current active project into history if meaningful and missing
-    if (hasMeaningfulProjectContent(project) && !historyList.some((h) => h.id === project.id)) {
+    if (hasMeaningfulContent(project) && !historyList.some((h) => h.id === project.id)) {
       upsertHistory(project, { persistToIDB: true });
     }
   }
@@ -1008,8 +1102,11 @@
   function renderHistoryModal() {
     if (!el.historyList) return;
 
+    // Safely prune any empty or duplicate entries whenever the archive modal opens
+    sanitizeHistoryList({ persist: true });
+
     // 1. Render last reset recovery banner
-    if (el.lastResetBanner && lastResetSnapshot && hasMeaningfulProjectContent(lastResetSnapshot)) {
+    if (el.lastResetBanner && lastResetSnapshot && hasMeaningfulContent(lastResetSnapshot)) {
       el.lastResetBanner.classList.remove('hidden');
       const title = lastResetSnapshot.mission.trim() || '(제목 없는 작업)';
       const when = formatDateTimeShort(lastResetSnapshot.resetAt || lastResetSnapshot.updatedAt);
@@ -1101,8 +1198,8 @@
     const fallbackItem = historyList.find((item) => item.id === targetId);
     if (!fallbackItem) return;
 
-    // Save current project before switching
-    if (hasMeaningfulProjectContent(project)) {
+    // Save current project before switching ONLY if it has meaningful content
+    if (hasMeaningfulContent(project)) {
       upsertHistory(project, { persistToIDB: true });
     }
 
@@ -1127,12 +1224,12 @@
       showToast('회의가 진행 중입니다. 먼저 [회의 중단] 후 복구해 주세요.', 'warning');
       return;
     }
-    if (!lastResetSnapshot) {
+    if (!lastResetSnapshot || !hasMeaningfulContent(lastResetSnapshot)) {
       showToast('복구할 직전 초기화 스냅샷이 없습니다.', 'info');
       return;
     }
 
-    if (hasMeaningfulProjectContent(project)) {
+    if (hasMeaningfulContent(project)) {
       upsertHistory(project, { persistToIDB: true });
     }
 
@@ -1140,7 +1237,7 @@
     const source = idbSnap && idbSnap.resetAt === lastResetSnapshot.resetAt ? idbSnap : lastResetSnapshot;
     const restored = safeMergeProject({
       ...source,
-      id: lastResetSnapshot.id || generateProjectId()
+      id: source.originalId || lastResetSnapshot.originalId || lastResetSnapshot.id || generateProjectId()
     });
 
     pendingMissionImages = [];
@@ -1174,10 +1271,14 @@
 
   function startFreshProject({ markAsReset = false } = {}) {
     if (isRunningMeeting) return;
-    archiveCurrentBeforeReplace({ markAsReset });
+    const hadContent = hasMeaningfulContent(project);
+    if (hadContent) {
+      archiveCurrentBeforeReplace({ markAsReset });
+    }
     pendingMissionImages = [];
     pendingChatImages = [];
     storageQuotaWarned = false;
+    // Keep new empty workspace in memory with 1 unique ID (not pushed to history or IndexedDB)
     project = createEmptyProject();
     saveProject({ skipHistory: true });
     renderAll();
@@ -1241,7 +1342,7 @@
         if (Array.isArray(parsed.history)) {
           for (const h of parsed.history) {
             const merged = safeMergeProject(h);
-            if (hasMeaningfulProjectContent(merged)) {
+            if (hasMeaningfulContent(merged)) {
               upsertHistory(merged, { persistToIDB: true });
               importedHistoryCount++;
             }
@@ -1249,7 +1350,7 @@
         }
         if (parsed.lastResetSnapshot && typeof parsed.lastResetSnapshot === 'object') {
           const mergedReset = safeMergeProject(parsed.lastResetSnapshot);
-          if (hasMeaningfulProjectContent(mergedReset)) {
+          if (hasMeaningfulContent(mergedReset)) {
             saveLastResetSnapshot(mergedReset);
           }
         }
@@ -2252,16 +2353,22 @@
     }
 
     const turns = Number(el.turnsSelect.value) || 3;
+    const reuseCurrentId = !hasStartedWork(project);
 
-    // Archive existing work to history before replacing with a new meeting
-    archiveCurrentBeforeReplace({ markAsReset: false });
+    // Archive existing work ONLY if current project already has meeting/dispatch/results/report progress
+    if (!reuseCurrentId) {
+      archiveCurrentBeforeReplace({ markAsReset: false });
+    }
 
-    // Reset current session for new meeting, moving staged mission images in
+    // Move staged mission images in while preserving projectId for fresh/draft workspaces
+    const baseProject = createEmptyProject();
     pendingMissionImages = [];
     pendingChatImages = [];
     storageQuotaWarned = false;
     project = {
-      ...createEmptyProject(),
+      ...baseProject,
+      id: reuseCurrentId && project.id ? project.id : baseProject.id,
+      createdAt: reuseCurrentId && project.createdAt ? project.createdAt : baseProject.createdAt,
       mission,
       missionImages: attachedMissionImages,
       turns,
@@ -3317,25 +3424,25 @@
       el.redispatchBtn.addEventListener('click', redispatchExternalExperts);
     }
 
-    // Reset Project (Always confirm & auto-save snapshot to History + Last Reset Recovery)
+    // Reset Project (Always confirm & auto-save snapshot to History + Last Reset Recovery ONLY when meaningful)
     el.resetProjectBtn.addEventListener('click', () => {
       if (isRunningMeeting) return;
-      const hasData =
-        hasMeaningfulProjectContent(project) ||
-        pendingMissionImages.length > 0 ||
-        pendingChatImages.length > 0;
+      const hasProjectData = hasMeaningfulContent(project);
+      const hasStagedOnly = !hasProjectData && (pendingMissionImages.length > 0 || pendingChatImages.length > 0);
 
-      const confirmMessage = hasData
+      const confirmMessage = hasProjectData
         ? '현재 프로젝트를 초기화하고 새 작업을 시작할까요?\n\n※ 초기화 직전 상태는 자동으로 [보관함]과 \'직전 작업 복구\'에 백업되어 실수로 눌러도 바로 되돌릴 수 있습니다.\n(저장된 Gemini API 설정은 유지됩니다.)'
-        : '새 프로젝트로 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)';
+        : hasStagedOnly
+          ? '첨부 대기 중인 이미지를 비우고 새 프로젝트로 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)'
+          : '새 프로젝트로 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)';
 
       if (!window.confirm(confirmMessage)) {
         return;
       }
 
-      startFreshProject({ markAsReset: hasData });
+      startFreshProject({ markAsReset: hasProjectData });
       showToast(
-        hasData
+        hasProjectData
           ? '새 프로젝트로 초기화했습니다. 실수였다면 상단 [보관함 → 직전 작업 복구]에서 바로 되돌릴 수 있습니다.'
           : '새 프로젝트로 초기화되었습니다.',
         'info',
