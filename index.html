@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>AI 팀 컨트롤 타워 — 자율 회의 & 외부 전문가 브릿지</title>
+  <meta name="description" content="Gemini API 기반 3인 페르소나 자율 회의와 외부 AI(피클·클로드·뮤즈·GPT·안티그래비티) 맞춤형 지시서 배분 및 최종 보고서 취합 컨트롤 타워" />
+  <meta name="theme-color" content="#0d0f12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="AI 컨트롤타워" />
+
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon.svg" />
+
+  <!-- Typography: Pretendard (Korean + Latin) & JetBrains Mono -->
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" />
+
+  <!-- Styles -->
+  <link rel="stylesheet" href="./styles.css" />
+
+  <!-- Libraries: Lucide Icons, Marked (Markdown), DOMPurify -->
+  <script defer src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 1. 상단 미션 바 (Header) -->
+    <header class="mission-bar" role="banner">
+      <div class="mission-bar__top">
+        <div class="brand">
+          <div class="brand__mark" aria-hidden="true">
+            <i data-lucide="radio-tower"></i>
+          </div>
+          <div class="brand__text">
+            <h1 class="brand__title">AI 팀 컨트롤 타워</h1>
+            <span class="brand__subtitle">자율 회의 · 외부 전문가 브릿지</span>
+          </div>
+        </div>
+
+        <div class="mission-bar__utilities">
+          <button
+            type="button"
+            id="api-settings-btn"
+            class="btn btn--surface btn--sm"
+            aria-haspopup="dialog"
+            aria-controls="api-modal"
+          >
+            <span id="api-status-dot" class="status-dot status-dot--idle" aria-hidden="true"></span>
+            <i data-lucide="key-round"></i>
+            <span>API 설정</span>
+            <span id="active-model-label" class="model-tag">gemini-2.5-flash</span>
+          </button>
+
+          <button
+            type="button"
+            id="reset-project-btn"
+            class="btn btn--ghost btn--sm"
+            title="현재 회의록과 외부 카드 결과를 모두 초기화합니다"
+          >
+            <i data-lucide="rotate-ccw"></i>
+            <span>새 프로젝트 초기화</span>
+          </button>
+        </div>
+      </div>
+
+      <form id="mission-form" class="mission-bar__controls" autocomplete="off">
+        <div class="mission-input-wrap">
+          <label for="mission-input" class="sr-only">오늘 처리할 업무나 콘텐츠 주제</label>
+          <i data-lucide="target" class="mission-input-wrap__icon" aria-hidden="true"></i>
+          <input
+            type="text"
+            id="mission-input"
+            class="mission-input"
+            placeholder="오늘 처리할 업무나 콘텐츠 주제를 입력하세요 (예: 이번 주말 신메뉴 출시 인스타·쓰레드 홍보 + 원두 납품처 일정 확인)"
+          />
+        </div>
+
+        <div class="mission-actions">
+          <div class="select-wrap" title="자율 회의 턴 수">
+            <label for="turns-select" class="sr-only">회의 턴 수</label>
+            <i data-lucide="messages-square" class="select-wrap__icon" aria-hidden="true"></i>
+            <select id="turns-select" class="turn-select">
+              <option value="3" selected>3턴 회의</option>
+              <option value="4">4턴 회의</option>
+              <option value="5">5턴 회의</option>
+            </select>
+            <i data-lucide="chevron-down" class="select-wrap__chevron" aria-hidden="true"></i>
+          </div>
+
+          <button type="submit" id="start-meeting-btn" class="btn btn--primary">
+            <i data-lucide="play"></i>
+            <span>자율 회의 시작</span>
+          </button>
+
+          <button
+            type="button"
+            id="stop-meeting-btn"
+            class="btn btn--danger hidden"
+          >
+            <i data-lucide="square"></i>
+            <span>회의 중지</span>
+          </button>
+
+          <button
+            type="button"
+            id="demo-meeting-btn"
+            class="btn btn--surface btn--icon-text"
+            title="API 키 없이 자율 회의와 외부 브릿지 배분 흐름을 미리 체험합니다"
+          >
+            <i data-lucide="sparkles"></i>
+            <span>데모 체험</span>
+          </button>
+        </div>
+      </form>
+    </header>
+
+    <!-- 2 & 3. 2단 분할 워크스페이스 -->
+    <main class="workspace" role="main">
+      <!-- 좌측 메인 영역: 내부 자율 회의실 -->
+      <section class="panel meeting-panel" aria-labelledby="meeting-panel-heading">
+        <div class="panel__header">
+          <div class="panel__title-group">
+            <h2 id="meeting-panel-heading" class="panel__title">내부 자율 회의실</h2>
+            <span id="meeting-status-badge" class="pill pill--neutral">대기 중</span>
+          </div>
+
+          <div class="persona-roster" aria-label="회의 참여 페르소나">
+            <span class="persona-chip persona-chip--planner" data-persona="planner">
+              <span class="persona-chip__dot"></span>기획자
+            </span>
+            <span class="persona-chip persona-chip--reviewer" data-persona="reviewer">
+              <span class="persona-chip__dot"></span>검수자
+            </span>
+            <span class="persona-chip persona-chip--lead" data-persona="lead">
+              <span class="persona-chip__dot"></span>팀장
+            </span>
+          </div>
+        </div>
+
+        <!-- 진행률 바 -->
+        <div id="meeting-progress-wrap" class="progress-track hidden" aria-hidden="true">
+          <div id="meeting-progress-bar" class="progress-track__fill"></div>
+        </div>
+
+        <div id="meeting-feed" class="meeting-feed" aria-live="polite">
+          <!-- 빈 상태 -->
+          <div id="meeting-empty" class="empty-state">
+            <div class="empty-state__icon" aria-hidden="true">
+              <i data-lucide="users-round"></i>
+            </div>
+            <h3 class="empty-state__title">자율 회의를 시작할 준비가 되었습니다</h3>
+            <p class="empty-state__desc">
+              상단에 오늘의 미션을 입력하고 <strong>자율 회의 시작</strong>을 누르면,
+              기획자·검수자·팀장이 순서대로 토론하고 우측 외부 전문가 5곳에 맞춤형 지시서를 자동 배분합니다.
+            </p>
+            <div class="sample-missions" aria-label="예시 미션 빠르게 채우기">
+              <span class="sample-missions__label">빠른 예시 입력</span>
+              <div class="sample-missions__list">
+                <button type="button" class="sample-chip" data-sample="가을 신메뉴 말차 라떼 출시: 인스타·쓰레드 홍보 콘텐츠 제작, 인근 로스터리 원두 재고 전화 확인, 트렌드 키워드 리서치">
+                  신메뉴 SNS 홍보 + 거래처 확인
+                </button>
+                <button type="button" class="sample-chip" data-sample="1인 SaaS 생산성 웹앱 베타 런칭: 소개 랜딩페이지 코드 수정·배포, 쓰레드 론칭 스토리 작성, 카피라이팅 교정, 경쟁 앱 가격 조사">
+                  1인 웹앱 런칭 + 랜딩 배포
+                </button>
+                <button type="button" class="sample-chip" data-sample="주말 팝업스토어 대관 문의 및 방문객 안내 카드뉴스·인스타 공지문 제작">
+                  팝업스토어 대관 &amp; 공지 제작
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 회의 메시지들이 동적으로 렌더링됨 -->
+          <div id="meeting-messages" class="meeting-messages"></div>
+
+          <!-- 발언 중 로딩 애니메이션 -->
+          <div id="typing-indicator" class="typing-card hidden" role="status" aria-live="assertive">
+            <div id="typing-avatar" class="msg-avatar msg-avatar--planner"></div>
+            <div class="typing-card__body">
+              <div class="typing-card__meta">
+                <span id="typing-speaker-name" class="typing-card__name">기획자</span>
+                <span id="typing-speaker-stage" class="typing-card__stage">목표 분석 및 초안 작성 중…</span>
+              </div>
+              <div class="typing-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 우측 패널: 외부 전문가 브릿지 & 최종 취합 -->
+      <section class="panel bridge-panel" aria-labelledby="bridge-panel-heading">
+        <div class="panel__header">
+          <div class="panel__title-group">
+            <h2 id="bridge-panel-heading" class="panel__title">외부 전문가 브릿지</h2>
+            <span id="dispatch-summary-badge" class="pill pill--neutral">배분 대기</span>
+          </div>
+          <div class="panel__header-actions">
+            <button type="button" id="toggle-all-cards-btn" class="btn btn--ghost btn--xs">
+              <i data-lucide="chevrons-up-down"></i>
+              <span>모두 펼치기</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="experts-stack" class="experts-stack">
+          <!-- 카드 1: 피클 (Pickle) -->
+          <article class="expert-card expert-card--pickle is-collapsed" id="card-pickle" data-expert="pickle">
+            <div class="expert-card__header" role="button" tabindex="0" aria-expanded="false" aria-controls="body-pickle">
+              <div class="expert-card__identity">
+                <span class="expert-icon expert-icon--pickle" aria-hidden="true">
+                  <i data-lucide="phone-call"></i>
+                </span>
+                <div class="expert-card__titles">
+                  <div class="expert-card__name-row">
+                    <h3 class="expert-card__name">피클 <span class="expert-card__en">Pickle</span></h3>
+                    <span class="expert-card__role">외부 실행 · 전화 · 조회</span>
+                  </div>
+                  <p id="pickle-summary" class="expert-card__summary">회의 종료 후 실행 지시서가 배분됩니다</p>
+                </div>
+              </div>
+              <div class="expert-card__header-right">
+                <span id="pickle-status-pill" class="pill pill--muted">대기</span>
+                <i data-lucide="chevron-down" class="expert-card__chevron" aria-hidden="true"></i>
+              </div>
+            </div>
+
+            <div id="body-pickle" class="expert-card__body">
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="pickle-prompt" class="field-label">전화 대본 / 외부 확인 지시문</label>
+                  <button type="button" id="pickle-copy-btn" class="btn btn--surface btn--xs">
+                    <i data-lucide="copy"></i>
+                    <span>지시문 복사</span>
+                  </button>
+                </div>
+                <textarea
+                  id="pickle-prompt"
+                  class="code-textarea"
+                  rows="4"
+                  placeholder="팀장이 생성한 피클용 전화 대본이나 외부 조회 지시문이 표시됩니다."
+                ></textarea>
+              </div>
+
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="pickle-result" class="field-label">결과 붙여넣기</label>
+                  <span id="pickle-result-indicator" class="input-state">미입력</span>
+                </div>
+                <textarea
+                  id="pickle-result"
+                  class="result-textarea"
+                  rows="3"
+                  placeholder="피클을 통해 확인한 통화 내용이나 조회 결과를 여기에 붙여넣으세요."
+                ></textarea>
+              </div>
+            </div>
+          </article>
+
+          <!-- 카드 2: 클로드 (Claude 무료) -->
+          <article class="expert-card expert-card--claude is-collapsed" id="card-claude" data-expert="claude">
+            <div class="expert-card__header" role="button" tabindex="0" aria-expanded="false" aria-controls="body-claude">
+              <div class="expert-card__identity">
+                <span class="expert-icon expert-icon--claude" aria-hidden="true">
+                  <i data-lucide="feather"></i>
+                </span>
+                <div class="expert-card__titles">
+                  <div class="expert-card__name-row">
+                    <h3 class="expert-card__name">클로드 <span class="expert-card__en">Claude 무료</span></h3>
+                    <span class="expert-card__role">문장 다듬기 · 최종 검수</span>
+                  </div>
+                  <p id="claude-summary" class="expert-card__summary">회의 종료 후 1회성 핵심 검수 프롬프트가 배분됩니다</p>
+                </div>
+              </div>
+              <div class="expert-card__header-right">
+                <span id="claude-status-pill" class="pill pill--muted">대기</span>
+                <i data-lucide="chevron-down" class="expert-card__chevron" aria-hidden="true"></i>
+              </div>
+            </div>
+
+            <div id="body-claude" class="expert-card__body">
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="claude-prompt" class="field-label">
+                    무료 한도 절약형 1회성 프롬프트
+                    <span id="claude-char-count" class="char-counter">0자</span>
+                  </label>
+                  <div class="inline-actions">
+                    <button type="button" id="claude-copy-btn" class="btn btn--ghost btn--xs" title="프롬프트만 복사">
+                      <i data-lucide="copy"></i>
+                      <span>복사</span>
+                    </button>
+                    <button type="button" id="claude-open-btn" class="btn btn--accent-claude btn--xs">
+                      <i data-lucide="external-link"></i>
+                      <span>클로드로 바로 열기</span>
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  id="claude-prompt"
+                  class="code-textarea"
+                  rows="5"
+                  placeholder="불필요한 배경 설명 없이 핵심만 담은 1회성 요청 프롬프트가 생성됩니다."
+                ></textarea>
+              </div>
+
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="claude-result" class="field-label">결과 붙여넣기</label>
+                  <div class="inline-actions">
+                    <span id="claude-result-indicator" class="input-state">미입력</span>
+                    <button
+                      type="button"
+                      id="claude-to-muse-btn"
+                      class="btn btn--handoff btn--xs"
+                      title="클로드 결과를 뮤즈 카드의 발행 본문으로 즉시 덮어씁니다"
+                    >
+                      <i data-lucide="arrow-down-right"></i>
+                      <span>클로드 결과 → 뮤즈로 반영</span>
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  id="claude-result"
+                  class="result-textarea"
+                  rows="4"
+                  placeholder="클로드가 다듬어 준 최종 문장을 붙여넣은 뒤, 위 버튼으로 뮤즈에 바로 반영할 수 있습니다."
+                ></textarea>
+              </div>
+            </div>
+          </article>
+
+          <!-- 카드 3: 뮤즈 (Muse) -->
+          <article class="expert-card expert-card--muse is-collapsed" id="card-muse" data-expert="muse">
+            <div class="expert-card__header" role="button" tabindex="0" aria-expanded="false" aria-controls="body-muse">
+              <div class="expert-card__identity">
+                <span class="expert-icon expert-icon--muse" aria-hidden="true">
+                  <i data-lucide="palette"></i>
+                </span>
+                <div class="expert-card__titles">
+                  <div class="expert-card__name-row">
+                    <h3 class="expert-card__name">뮤즈 <span class="expert-card__en">Muse</span></h3>
+                    <span class="expert-card__role">창작 · 인스타·쓰레드 SNS 발행</span>
+                  </div>
+                  <div id="muse-platform-badges" class="platform-badges" aria-label="발행 플랫폼"></div>
+                  <p id="muse-summary" class="expert-card__summary">회의 종료 후 SNS 발행 지시서와 미디어 가이드가 배분됩니다</p>
+                </div>
+              </div>
+              <div class="expert-card__header-right">
+                <span id="muse-status-pill" class="pill pill--muted">대기</span>
+                <i data-lucide="chevron-down" class="expert-card__chevron" aria-hidden="true"></i>
+              </div>
+            </div>
+
+            <div id="body-muse" class="expert-card__body">
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="muse-prompt" class="field-label">
+                    발행 본문 / 전용 지시서
+                    <span id="muse-handoff-badge" class="pill pill--handoff hidden">클로드 반영됨</span>
+                  </label>
+                  <button type="button" id="muse-copy-btn" class="btn btn--accent-muse btn--xs">
+                    <i data-lucide="copy"></i>
+                    <span>발행 지시서 복사</span>
+                  </button>
+                </div>
+                <textarea
+                  id="muse-prompt"
+                  class="code-textarea"
+                  rows="6"
+                  placeholder="인스타 캡션(줄바꿈/해시태그 포함), 쓰레드 타래 문구 또는 창작 지시서가 표시됩니다."
+                ></textarea>
+              </div>
+
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="muse-media-guide" class="field-label">
+                    <i data-lucide="image" class="inline-icon"></i>
+                    첨부 미디어 가이드
+                  </label>
+                </div>
+                <textarea
+                  id="muse-media-guide"
+                  class="media-guide-textarea"
+                  rows="2"
+                  placeholder="이미지 비율, 촬영 구도, 카드뉴스 구성, 영상 포인트 등 미디어 가이드가 표시됩니다."
+                ></textarea>
+              </div>
+
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="muse-result" class="field-label">발행 URL / 완료 메모</label>
+                  <span id="muse-result-indicator" class="input-state">미입력</span>
+                </div>
+                <textarea
+                  id="muse-result"
+                  class="result-textarea"
+                  rows="2"
+                  placeholder="발행된 인스타/쓰레드 URL 또는 예약 발행 완료 메모를 남겨주세요."
+                ></textarea>
+              </div>
+            </div>
+          </article>
+
+          <!-- 카드 4: GPT (무료) -->
+          <article class="expert-card expert-card--gpt is-collapsed" id="card-gpt" data-expert="gpt">
+            <div class="expert-card__header" role="button" tabindex="0" aria-expanded="false" aria-controls="body-gpt">
+              <div class="expert-card__identity">
+                <span class="expert-icon expert-icon--gpt" aria-hidden="true">
+                  <i data-lucide="globe"></i>
+                </span>
+                <div class="expert-card__titles">
+                  <div class="expert-card__name-row">
+                    <h3 class="expert-card__name">GPT <span class="expert-card__en">무료</span></h3>
+                    <span class="expert-card__role">웹 검색 · 브레인스토밍</span>
+                  </div>
+                  <p id="gpt-summary" class="expert-card__summary">회의 종료 후 웹 리서치·아이디어 프롬프트가 배분됩니다</p>
+                </div>
+              </div>
+              <div class="expert-card__header-right">
+                <span id="gpt-status-pill" class="pill pill--muted">대기</span>
+                <i data-lucide="chevron-down" class="expert-card__chevron" aria-hidden="true"></i>
+              </div>
+            </div>
+
+            <div id="body-gpt" class="expert-card__body">
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="gpt-prompt" class="field-label">
+                    웹 검색 / 브레인스토밍 프롬프트
+                    <span id="gpt-char-count" class="char-counter">0자</span>
+                  </label>
+                  <div class="inline-actions">
+                    <button type="button" id="gpt-copy-btn" class="btn btn--ghost btn--xs" title="프롬프트만 복사">
+                      <i data-lucide="copy"></i>
+                      <span>복사</span>
+                    </button>
+                    <button type="button" id="gpt-open-btn" class="btn btn--accent-gpt btn--xs">
+                      <i data-lucide="external-link"></i>
+                      <span>GPT로 바로 열기</span>
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  id="gpt-prompt"
+                  class="code-textarea"
+                  rows="4"
+                  placeholder="실시간 웹 검색이나 다각도 브레인스토밍 프롬프트가 생성됩니다."
+                ></textarea>
+              </div>
+
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="gpt-result" class="field-label">결과 붙여넣기</label>
+                  <span id="gpt-result-indicator" class="input-state">미입력</span>
+                </div>
+                <textarea
+                  id="gpt-result"
+                  class="result-textarea"
+                  rows="3"
+                  placeholder="GPT에서 조사하거나 브레인스토밍한 핵심 결과를 붙여넣으세요."
+                ></textarea>
+              </div>
+            </div>
+          </article>
+
+          <!-- 카드 5: 안티그래비티 (Antigravity) -->
+          <article class="expert-card expert-card--antigravity is-collapsed" id="card-antigravity" data-expert="antigravity">
+            <div class="expert-card__header" role="button" tabindex="0" aria-expanded="false" aria-controls="body-antigravity">
+              <div class="expert-card__identity">
+                <span class="expert-icon expert-icon--antigravity" aria-hidden="true">
+                  <i data-lucide="rocket"></i>
+                </span>
+                <div class="expert-card__titles">
+                  <div class="expert-card__name-row">
+                    <h3 class="expert-card__name">안티그래비티 <span class="expert-card__en">Antigravity</span></h3>
+                    <span class="expert-card__role">개발 · 코드 작성 · 웹앱 수정 및 배포</span>
+                  </div>
+                  <p id="antigravity-summary" class="expert-card__summary">회의 종료 후 개발·코드 수정 및 배포 지시서가 배분됩니다</p>
+                </div>
+              </div>
+              <div class="expert-card__header-right">
+                <span id="antigravity-status-pill" class="pill pill--muted">대기</span>
+                <i data-lucide="chevron-down" class="expert-card__chevron" aria-hidden="true"></i>
+              </div>
+            </div>
+
+            <div id="body-antigravity" class="expert-card__body">
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="antigravity-prompt" class="field-label">개발 지시서 (프롬프트)</label>
+                  <div class="inline-actions">
+                    <button type="button" id="antigravity-copy-btn" class="btn btn--surface btn--xs">
+                      <i data-lucide="copy"></i>
+                      <span>지시서 복사</span>
+                    </button>
+                    <button type="button" id="antigravity-open-btn" class="btn btn--accent-antigravity btn--xs">
+                      <i data-lucide="external-link"></i>
+                      <span>안티그래비티 열기</span>
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  id="antigravity-prompt"
+                  class="code-textarea"
+                  rows="5"
+                  placeholder="팀장이 생성한 개발·코드 작성·웹앱 수정 및 배포 지시서가 표시됩니다."
+                ></textarea>
+              </div>
+
+              <div class="field-block">
+                <div class="field-block__label-row">
+                  <label for="antigravity-result" class="field-label">배포 URL / 작업 결과 메모</label>
+                  <span id="antigravity-result-indicator" class="input-state">미입력</span>
+                </div>
+                <textarea
+                  id="antigravity-result"
+                  class="result-textarea"
+                  rows="3"
+                  placeholder="안티그래비티에서 완료한 배포 URL, 커밋/PR 요약 또는 작업 결과 메모를 남겨주세요."
+                ></textarea>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- 하단 고정 영역: 최종 취합하기 -->
+        <div class="synthesis-bar">
+          <div class="synthesis-bar__meta">
+            <span class="synthesis-bar__label">외부 결과 입력</span>
+            <strong id="results-count-text" class="synthesis-bar__count">0 / 5</strong>
+          </div>
+          <div class="synthesis-bar__actions">
+            <button type="button" id="view-report-btn" class="btn btn--surface btn--sm hidden">
+              <i data-lucide="file-text"></i>
+              <span>최근 보고서</span>
+            </button>
+            <button type="button" id="synthesize-btn" class="btn btn--primary">
+              <i data-lucide="layers"></i>
+              <span>최종 취합하기</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 모달 1: API 설정 -->
+  <div id="api-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="api-modal-title">
+    <div class="modal-card modal-card--sm">
+      <div class="modal-card__header">
+        <div>
+          <h2 id="api-modal-title" class="modal-card__title">Gemini API 설정</h2>
+          <p class="modal-card__subtitle">키는 브라우저 localStorage에만 안전하게 저장됩니다.</p>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="api-modal" aria-label="닫기">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <form id="api-settings-form" class="modal-card__body">
+        <div class="form-group">
+          <label for="api-key-input" class="field-label">Gemini API Key</label>
+          <div class="input-with-action">
+            <input
+              type="password"
+              id="api-key-input"
+              class="text-input"
+              placeholder="AIza..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" id="toggle-key-visibility" class="icon-btn" aria-label="API 키 표시 전환">
+              <i data-lucide="eye"></i>
+            </button>
+          </div>
+          <p class="field-help">
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>에서 무료 또는 유료 API 키를 발급받을 수 있습니다.
+          </p>
+        </div>
+
+        <div class="form-group">
+          <label for="model-select" class="field-label">사용할 Gemini 모델</label>
+          <select id="model-select" class="text-input">
+            <option value="gemini-2.5-flash">gemini-2.5-flash (기본 · 빠르고 균형 잡힘)</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro (고난도 추론 · 깊은 토론)</option>
+            <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (초경량 · 최저 지연)</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash (안정 구버전)</option>
+            <option value="custom">직접 입력…</option>
+          </select>
+        </div>
+
+        <div id="custom-model-group" class="form-group hidden">
+          <label for="custom-model-input" class="field-label">사용자 지정 모델 ID</label>
+          <input
+            type="text"
+            id="custom-model-input"
+            class="text-input"
+            placeholder="예: gemini-2.5-flash-preview-05-20"
+          />
+        </div>
+
+        <div class="modal-card__footer">
+          <button type="button" id="clear-api-key-btn" class="btn btn--ghost btn--sm">키 삭제</button>
+          <div class="modal-card__footer-right">
+            <button type="button" class="btn btn--surface btn--sm" data-close-modal="api-modal">취소</button>
+            <button type="submit" class="btn btn--primary btn--sm">설정 저장</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 모달 2: 최종 취합 보고서 -->
+  <div id="report-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="report-modal-title">
+    <div class="modal-card modal-card--lg">
+      <div class="modal-card__header">
+        <div>
+          <h2 id="report-modal-title" class="modal-card__title">최종 완성본 보고서</h2>
+          <p id="report-modal-meta" class="modal-card__subtitle">내부 회의록과 외부 전문가 5곳의 결과물을 팀장이 종합했습니다.</p>
+        </div>
+        <div class="modal-card__header-actions">
+          <button type="button" id="toggle-report-raw-btn" class="btn btn--ghost btn--xs">
+            <i data-lucide="code-2"></i>
+            <span>원본 마크다운</span>
+          </button>
+          <button type="button" id="copy-report-btn" class="btn btn--primary btn--xs">
+            <i data-lucide="copy"></i>
+            <span>전체 복사</span>
+          </button>
+          <button type="button" id="download-report-btn" class="btn btn--surface btn--xs">
+            <i data-lucide="download"></i>
+            <span>.md 저장</span>
+          </button>
+          <button type="button" class="icon-btn" data-close-modal="report-modal" aria-label="닫기">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+      </div>
+
+      <div class="modal-card__body modal-card__body--scroll">
+        <div id="report-loading" class="report-loading hidden">
+          <div class="spinner" aria-hidden="true"></div>
+          <p class="report-loading__title">팀장이 최종 완성본을 작성하고 있습니다…</p>
+          <p class="report-loading__desc">내부 자율 회의록과 피클·클로드·뮤즈·GPT·안티그래비티 결과물을 하나의 문서로 취합 중입니다.</p>
+        </div>
+        <article id="report-rendered" class="markdown-body"></article>
+        <textarea id="report-raw" class="report-raw hidden" readonly aria-label="최종 보고서 마크다운 원본"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- 토스트 알림 컨테이너 -->
+  <div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="알림"></div>
+</body>
+</html>

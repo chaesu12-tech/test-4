@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0d0f12"/>
+  <rect x="28" y="28" width="456" height="456" rx="88" fill="#141820" stroke="#262c36" stroke-width="8"/>
+  <!-- Radar/Tower rings -->
+  <circle cx="256" cy="240" r="136" stroke="#222832" stroke-width="6" stroke-dasharray="12 10"/>
+  <circle cx="256" cy="240" r="84" stroke="#10b981" stroke-opacity="0.35" stroke-width="6"/>
+  <!-- 3 Persona nodes -->
+  <circle cx="152" cy="300" r="24" fill="#38bdf8"/>
+  <circle cx="360" cy="300" r="24" fill="#f59e0b"/>
+  <circle cx="256" cy="124" r="26" fill="#10b981"/>
+  <!-- Connection lines -->
+  <path d="M256 150 L166 280 M256 150 L346 280 M176 300 L336 300" stroke="#475569" stroke-width="7" stroke-linecap="round"/>
+  <!-- Center control hub -->
+  <circle cx="256" cy="240" r="30" fill="#0d0f12" stroke="#f8fafc" stroke-width="8"/>
+  <circle cx="256" cy="240" r="10" fill="#10b981"/>
+  <!-- Base foundation -->
+  <rect x="168" y="380" width="176" height="16" rx="8" fill="#334155"/>
+  <rect x="208" y="408" width="96" height="12" rx="6" fill="#1e293b"/>
+</svg>

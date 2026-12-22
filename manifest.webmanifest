@@ -1,0 +1,20 @@
+{
+  "name": "AI 팀 컨트롤 타워",
+  "short_name": "AI 컨트롤타워",
+  "description": "Gemini 자율 회의와 외부 AI 전문가(피클·클로드·뮤즈·GPT·안티그래비티) 지시서 배분 및 최종 취합 워크스페이스",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d0f12",
+  "theme_color": "#0d0f12",
+  "orientation": "any",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

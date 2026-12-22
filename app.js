@@ -1,0 +1,1912 @@
+/* ==========================================================================
+   AI 팀 컨트롤 타워 — Core Application Logic
+   - Gemini REST API Sequential Multi-Persona Loop
+   - Structured JSON External Expert Dispatch (Pickle, Claude, Muse, GPT, Antigravity)
+   - Claude -> Muse Instant Handoff & 1500-char Deep-Link Guard
+   - Final Markdown Synthesis & LocalStorage Persistence
+   ========================================================================== */
+
+(() => {
+  'use strict';
+
+  const STORAGE_KEYS = {
+    SETTINGS: 'ai_tower_settings_v1',
+    PROJECT: 'ai_tower_project_v1'
+  };
+
+  const PRESET_MODELS = [
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash'
+  ];
+
+  const DEFAULT_MODEL = 'gemini-2.5-flash';
+  const DEEP_LINK_MAX_CHARS = 1500;
+  const EXPERT_KEYS = ['pickle', 'claude', 'muse', 'gpt', 'antigravity'];
+  const ANTIGRAVITY_REMOTE_URL = 'https://antigravity.google.com/remote';
+
+  const PERSONAS = {
+    planner: {
+      id: 'planner',
+      name: '기획자',
+      en: 'Planner',
+      role: '목표 분석 · 실행안 설계',
+      icon: 'compass',
+      stageFirst: '목표를 분석하고 초기 실행안을 설계 중…',
+      stageFollowup: '검수자 피드백을 반영해 수정안을 정리 중…',
+      systemPrompt: [
+        '당신은 AI 팀의 "기획자(Planner)"입니다.',
+        '역할: 사용자의 목표를 핵심 과제로 구조화하고, 타겟·콘셉트·초기 실행안과 콘텐츠 초안 아이디어를 구체적으로 제안합니다.',
+        '규칙:',
+        '- 한국어로 간결하고 실무적으로 말하세요 (불필요한 인사말 생략).',
+        '- 250~420자 내외로 핵심 bullet 위주로 구조화하세요.',
+        '- 이전 발언에 검수자의 지적이 있다면, 해당 지적을 직접 인용해 수용하거나 대안을 제시하며 실행안을 보완하세요.'
+      ].join('\n')
+    },
+    reviewer: {
+      id: 'reviewer',
+      name: '검수자',
+      en: 'Reviewer',
+      role: '허점 점검 · 현실성 보완',
+      icon: 'shield-alert',
+      stageFirst: '기획안의 허점과 보완 포인트를 점검 중…',
+      stageFollowup: '수정안의 실행 리스크와 디테일을 최종 점검 중…',
+      systemPrompt: [
+        '당신은 AI 팀의 "검수자(Reviewer)"입니다.',
+        '역할: 기획자의 제안에서 놓친 리스크, 현실적 제약, 메시지 약점, 누락된 사실 확인 항목을 날카롭게 짚고 구체적인 보완책을 제시합니다.',
+        '규칙:',
+        '- 한국어로 직설적이지만 건설적으로 피드백하세요.',
+        '- 250~400자 내외로 "지적 포인트"와 "구체적 보완안"을 명확히 구분해 작성하세요.',
+        '- 단순히 칭찬만 하지 말고 실제로 외부 확인(전화/조회), 최신 웹 검색, 문장 교정, 개발/웹앱 수정이 필요한 지점을 콕 짚어주세요.'
+      ].join('\n')
+    },
+    lead: {
+      id: 'lead',
+      name: '팀장',
+      en: 'Team Lead',
+      role: '최종 방향 확정 · 외부 분배 결정',
+      icon: 'crown',
+      stageFirst: '논의를 종합해 최종 방향과 외부 분배를 확정 중…',
+      stageDispatch: '외부 전문가 5곳(피클·클로드·뮤즈·GPT·안티그래비티)용 지시서를 생성 중…',
+      systemPrompt: [
+        '당신은 AI 팀의 "팀장(Team Lead)"입니다.',
+        '역할: 기획자와 검수자의 논의를 종합해 최종 실행 방향을 확정하고, 아래 5개 외부 전문가 중 꼭 필요한 곳에만 업무를 배분합니다.',
+        '- 피클(Pickle): 전화 문의, 예약, 매장/거래처 재고 확인 등 외부 실행/조회',
+        '- 클로드(Claude 무료): 최종 카피/원고의 문장 다듬기, 톤앤매너 교정, 최종 검수 (1회성 핵심 요청)',
+        '- 뮤즈(Muse): 창작 작업 및 인스타그램/쓰레드 SNS 발행 (캡션, 쓰레드 타래, 미디어 가이드)',
+        '- GPT(무료): 최신 웹 검색, 트렌드/경쟁사 리서치, 추가 브레인스토밍',
+        '- 안티그래비티(Antigravity): 개발, 코드 작성, 웹페이지/웹앱 수정 및 배포 전담 (개발·코딩·웹페이지 제작이 필요 없는 업무면 배분 제외)',
+        '규칙:',
+        '- 한국어로 명쾌하게 의사결정하세요 (300~450자 내외).',
+        '- 최종 실행 방향 요약 + 각 외부 툴 배분 여부(필요/불필요)와 이유를 명확히 정리하세요.'
+      ].join('\n')
+    }
+  };
+
+  const TURN_SCHEDULES = {
+    3: ['planner', 'reviewer', 'lead'],
+    4: ['planner', 'reviewer', 'planner', 'lead'],
+    5: ['planner', 'reviewer', 'planner', 'reviewer', 'lead']
+  };
+
+  const DISPATCH_RESPONSE_SCHEMA = {
+    type: 'OBJECT',
+    properties: {
+      pickle: {
+        type: 'OBJECT',
+        properties: {
+          needed: { type: 'BOOLEAN' },
+          task_summary: { type: 'STRING' },
+          prompt: { type: 'STRING' }
+        },
+        required: ['needed', 'task_summary', 'prompt']
+      },
+      claude: {
+        type: 'OBJECT',
+        properties: {
+          needed: { type: 'BOOLEAN' },
+          task_summary: { type: 'STRING' },
+          prompt: { type: 'STRING' }
+        },
+        required: ['needed', 'task_summary', 'prompt']
+      },
+      muse: {
+        type: 'OBJECT',
+        properties: {
+          needed: { type: 'BOOLEAN' },
+          task_type: { type: 'STRING', enum: ['sns_publish', 'creative'] },
+          platforms: {
+            type: 'ARRAY',
+            items: { type: 'STRING', enum: ['instagram', 'threads'] }
+          },
+          prompt: { type: 'STRING' },
+          media_guide: { type: 'STRING' }
+        },
+        required: ['needed', 'task_type', 'platforms', 'prompt', 'media_guide']
+      },
+      gpt: {
+        type: 'OBJECT',
+        properties: {
+          needed: { type: 'BOOLEAN' },
+          task_summary: { type: 'STRING' },
+          prompt: { type: 'STRING' }
+        },
+        required: ['needed', 'task_summary', 'prompt']
+      },
+      antigravity: {
+        type: 'OBJECT',
+        properties: {
+          needed: { type: 'BOOLEAN' },
+          task_summary: { type: 'STRING' },
+          prompt: { type: 'STRING' }
+        },
+        required: ['needed', 'task_summary', 'prompt']
+      }
+    },
+    required: ['pickle', 'claude', 'muse', 'gpt', 'antigravity']
+  };
+
+  /* ------------------------------------------------------------------------
+     State
+     ------------------------------------------------------------------------ */
+  function createEmptyDispatch() {
+    return {
+      pickle: { needed: false, task_summary: '', prompt: '' },
+      claude: { needed: false, task_summary: '', prompt: '' },
+      muse: {
+        needed: false,
+        task_type: 'creative',
+        platforms: [],
+        prompt: '',
+        media_guide: ''
+      },
+      gpt: { needed: false, task_summary: '', prompt: '' },
+      antigravity: { needed: false, task_summary: '', prompt: '' }
+    };
+  }
+
+  function createEmptyProject() {
+    return {
+      mission: '',
+      turns: 3,
+      isDemoSession: false,
+      dispatched: false,
+      messages: [],
+      dispatch: createEmptyDispatch(),
+      results: {
+        pickle: '',
+        claude: '',
+        muse: '',
+        gpt: '',
+        antigravity: ''
+      },
+      museHandoffApplied: false,
+      finalReport: ''
+    };
+  }
+
+  let settings = loadSettings();
+  let project = loadProject();
+  let isRunningMeeting = false;
+  let meetingAbortController = null;
+  let isRawReportMode = false;
+
+  /* ------------------------------------------------------------------------
+     DOM References
+     ------------------------------------------------------------------------ */
+  const el = {
+    // Header
+    apiSettingsBtn: document.getElementById('api-settings-btn'),
+    apiStatusDot: document.getElementById('api-status-dot'),
+    activeModelLabel: document.getElementById('active-model-label'),
+    resetProjectBtn: document.getElementById('reset-project-btn'),
+    missionForm: document.getElementById('mission-form'),
+    missionInput: document.getElementById('mission-input'),
+    turnsSelect: document.getElementById('turns-select'),
+    startMeetingBtn: document.getElementById('start-meeting-btn'),
+    stopMeetingBtn: document.getElementById('stop-meeting-btn'),
+    demoMeetingBtn: document.getElementById('demo-meeting-btn'),
+
+    // Left Meeting Panel
+    meetingStatusBadge: document.getElementById('meeting-status-badge'),
+    meetingProgressWrap: document.getElementById('meeting-progress-wrap'),
+    meetingProgressBar: document.getElementById('meeting-progress-bar'),
+    meetingFeed: document.getElementById('meeting-feed'),
+    meetingEmpty: document.getElementById('meeting-empty'),
+    meetingMessages: document.getElementById('meeting-messages'),
+    typingIndicator: document.getElementById('typing-indicator'),
+    typingAvatar: document.getElementById('typing-avatar'),
+    typingSpeakerName: document.getElementById('typing-speaker-name'),
+    typingSpeakerStage: document.getElementById('typing-speaker-stage'),
+    personaChips: document.querySelectorAll('.persona-chip'),
+    sampleChips: document.querySelectorAll('.sample-chip'),
+
+    // Right Bridge Panel
+    dispatchSummaryBadge: document.getElementById('dispatch-summary-badge'),
+    toggleAllCardsBtn: document.getElementById('toggle-all-cards-btn'),
+    expertCards: {
+      pickle: document.getElementById('card-pickle'),
+      claude: document.getElementById('card-claude'),
+      muse: document.getElementById('card-muse'),
+      gpt: document.getElementById('card-gpt'),
+      antigravity: document.getElementById('card-antigravity')
+    },
+    summaries: {
+      pickle: document.getElementById('pickle-summary'),
+      claude: document.getElementById('claude-summary'),
+      muse: document.getElementById('muse-summary'),
+      gpt: document.getElementById('gpt-summary'),
+      antigravity: document.getElementById('antigravity-summary')
+    },
+    statusPills: {
+      pickle: document.getElementById('pickle-status-pill'),
+      claude: document.getElementById('claude-status-pill'),
+      muse: document.getElementById('muse-status-pill'),
+      gpt: document.getElementById('gpt-status-pill'),
+      antigravity: document.getElementById('antigravity-status-pill')
+    },
+    prompts: {
+      pickle: document.getElementById('pickle-prompt'),
+      claude: document.getElementById('claude-prompt'),
+      muse: document.getElementById('muse-prompt'),
+      gpt: document.getElementById('gpt-prompt'),
+      antigravity: document.getElementById('antigravity-prompt')
+    },
+    results: {
+      pickle: document.getElementById('pickle-result'),
+      claude: document.getElementById('claude-result'),
+      muse: document.getElementById('muse-result'),
+      gpt: document.getElementById('gpt-result'),
+      antigravity: document.getElementById('antigravity-result')
+    },
+    resultIndicators: {
+      pickle: document.getElementById('pickle-result-indicator'),
+      claude: document.getElementById('claude-result-indicator'),
+      muse: document.getElementById('muse-result-indicator'),
+      gpt: document.getElementById('gpt-result-indicator'),
+      antigravity: document.getElementById('antigravity-result-indicator')
+    },
+    claudeCharCount: document.getElementById('claude-char-count'),
+    gptCharCount: document.getElementById('gpt-char-count'),
+    musePlatformBadges: document.getElementById('muse-platform-badges'),
+    museMediaGuide: document.getElementById('muse-media-guide'),
+    museHandoffBadge: document.getElementById('muse-handoff-badge'),
+
+    // Expert Card Action Buttons
+    pickleCopyBtn: document.getElementById('pickle-copy-btn'),
+    claudeCopyBtn: document.getElementById('claude-copy-btn'),
+    claudeOpenBtn: document.getElementById('claude-open-btn'),
+    claudeToMuseBtn: document.getElementById('claude-to-muse-btn'),
+    museCopyBtn: document.getElementById('muse-copy-btn'),
+    gptCopyBtn: document.getElementById('gpt-copy-btn'),
+    gptOpenBtn: document.getElementById('gpt-open-btn'),
+    antigravityCopyBtn: document.getElementById('antigravity-copy-btn'),
+    antigravityOpenBtn: document.getElementById('antigravity-open-btn'),
+
+    // Synthesis Footer
+    resultsCountText: document.getElementById('results-count-text'),
+    viewReportBtn: document.getElementById('view-report-btn'),
+    synthesizeBtn: document.getElementById('synthesize-btn'),
+
+    // API Settings Modal
+    apiModal: document.getElementById('api-modal'),
+    apiSettingsForm: document.getElementById('api-settings-form'),
+    apiKeyInput: document.getElementById('api-key-input'),
+    toggleKeyVisibility: document.getElementById('toggle-key-visibility'),
+    modelSelect: document.getElementById('model-select'),
+    customModelGroup: document.getElementById('custom-model-group'),
+    customModelInput: document.getElementById('custom-model-input'),
+    clearApiKeyBtn: document.getElementById('clear-api-key-btn'),
+
+    // Report Modal
+    reportModal: document.getElementById('report-modal'),
+    reportModalMeta: document.getElementById('report-modal-meta'),
+    reportLoading: document.getElementById('report-loading'),
+    reportRendered: document.getElementById('report-rendered'),
+    reportRaw: document.getElementById('report-raw'),
+    toggleReportRawBtn: document.getElementById('toggle-report-raw-btn'),
+    copyReportBtn: document.getElementById('copy-report-btn'),
+    downloadReportBtn: document.getElementById('download-report-btn'),
+
+    toastContainer: document.getElementById('toast-container')
+  };
+
+  /* ------------------------------------------------------------------------
+     Persistence Helpers
+     ------------------------------------------------------------------------ */
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+          model: typeof parsed.model === 'string' && parsed.model.trim()
+            ? parsed.model.trim()
+            : DEFAULT_MODEL
+        };
+      }
+    } catch (_) {
+      // Ignore corrupt storage
+    }
+    return { apiKey: '', model: DEFAULT_MODEL };
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+    } catch (_) {
+      showToast('브라우저 저장소(localStorage)에 설정을 저장할 수 없습니다.', 'error');
+    }
+  }
+
+  function loadProject() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.PROJECT);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          ...createEmptyProject(),
+          ...parsed,
+          dispatch: normalizeDispatch(parsed.dispatch),
+          results: {
+            ...createEmptyProject().results,
+            ...(parsed.results || {})
+          },
+          messages: Array.isArray(parsed.messages) ? parsed.messages : []
+        };
+      }
+    } catch (_) {
+      // Ignore corrupt storage
+    }
+    return createEmptyProject();
+  }
+
+  function saveProject() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.PROJECT, JSON.stringify(project));
+    } catch (_) {
+      // Silently ignore quota errors
+    }
+  }
+
+  function normalizeDispatch(raw) {
+    const base = createEmptyDispatch();
+    if (!raw || typeof raw !== 'object') return base;
+
+    const cleanStr = (v) => (typeof v === 'string' ? v : '');
+
+    if (raw.pickle && typeof raw.pickle === 'object') {
+      base.pickle = {
+        needed: Boolean(raw.pickle.needed),
+        task_summary: cleanStr(raw.pickle.task_summary),
+        prompt: cleanStr(raw.pickle.prompt)
+      };
+    }
+
+    if (raw.claude && typeof raw.claude === 'object') {
+      base.claude = {
+        needed: Boolean(raw.claude.needed),
+        task_summary: cleanStr(raw.claude.task_summary),
+        prompt: cleanStr(raw.claude.prompt)
+      };
+    }
+
+    if (raw.muse && typeof raw.muse === 'object') {
+      const taskType = raw.muse.task_type === 'sns_publish' ? 'sns_publish' : 'creative';
+      const rawPlatforms = Array.isArray(raw.muse.platforms) ? raw.muse.platforms : [];
+      const platforms = rawPlatforms
+        .map((p) => String(p).toLowerCase().trim())
+        .filter((p) => p === 'instagram' || p === 'threads');
+
+      base.muse = {
+        needed: Boolean(raw.muse.needed),
+        task_type: taskType,
+        platforms: Array.from(new Set(platforms)),
+        prompt: cleanStr(raw.muse.prompt),
+        media_guide: cleanStr(raw.muse.media_guide)
+      };
+    }
+
+    if (raw.gpt && typeof raw.gpt === 'object') {
+      base.gpt = {
+        needed: Boolean(raw.gpt.needed),
+        task_summary: cleanStr(raw.gpt.task_summary),
+        prompt: cleanStr(raw.gpt.prompt)
+      };
+    }
+
+    if (raw.antigravity && typeof raw.antigravity === 'object') {
+      base.antigravity = {
+        needed: Boolean(raw.antigravity.needed),
+        task_summary: cleanStr(raw.antigravity.task_summary),
+        prompt: cleanStr(raw.antigravity.prompt)
+      };
+    }
+
+    return base;
+  }
+
+  /* ------------------------------------------------------------------------
+     Utility Functions
+     ------------------------------------------------------------------------ */
+  function refreshIcons() {
+    if (window.lucide && typeof window.lucide.createIcons === 'function') {
+      window.lucide.createIcons();
+    }
+  }
+
+  function renderMarkdownSafe(text) {
+    const source = typeof text === 'string' ? text : '';
+    if (window.marked && typeof window.marked.parse === 'function') {
+      // Preserve single tildes used in Korean ranges (e.g. 2~3번, 3~5초) outside fenced code blocks
+      const segments = source.split(/(```[\s\S]*?```)/g);
+      const escapedSource = segments
+        .map((seg, idx) => (idx % 2 === 1 ? seg : seg.replace(/(^|[^~])~(?!~)/g, '$1&#126;')))
+        .join('');
+      const rawHtml = window.marked.parse(escapedSource, { breaks: true, gfm: true });
+      if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
+        return window.DOMPurify.sanitize(rawHtml);
+      }
+      return rawHtml;
+    }
+    // Safe HTML-escaped fallback if CDN marked isn't loaded
+    return source
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/\n/g, '<br />');
+  }
+
+  async function copyToClipboard(text) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {
+      // Fallback below
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function showToast(message, type = 'info', duration = 3400) {
+    const iconMap = {
+      success: 'check-circle-2',
+      warning: 'alert-triangle',
+      error: 'x-circle',
+      info: 'info'
+    };
+
+    const toast = document.createElement('div');
+    toast.className = `toast toast--${type}`;
+    toast.innerHTML = `
+      <i data-lucide="${iconMap[type] || 'info'}" class="toast__icon" aria-hidden="true"></i>
+      <span></span>
+    `;
+    toast.querySelector('span').textContent = message;
+    el.toastContainer.appendChild(toast);
+    refreshIcons();
+
+    window.setTimeout(() => {
+      toast.classList.add('is-leaving');
+      window.setTimeout(() => toast.remove(), 220);
+    }, duration);
+  }
+
+  function formatTime(isoOrDate) {
+    const d = isoOrDate ? new Date(isoOrDate) : new Date();
+    return d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function sleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, ms);
+      if (signal) {
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true }
+        );
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     Gemini REST API Client
+     ------------------------------------------------------------------------ */
+  async function callGemini({ systemInstruction, userPrompt, jsonMode = false, useSchema = false, temperature = 0.7, signal }) {
+    const apiKey = settings.apiKey.trim();
+    const model = settings.model.trim() || DEFAULT_MODEL;
+
+    if (!apiKey) {
+      throw new Error('Gemini API 키가 설정되지 않았습니다. 상단 [API 설정]에서 키를 입력해 주세요.');
+    }
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const generationConfig = {
+      temperature
+    };
+
+    if (jsonMode) {
+      generationConfig.responseMimeType = 'application/json';
+      if (useSchema) {
+        generationConfig.responseSchema = DISPATCH_RESPONSE_SCHEMA;
+      }
+    }
+
+    const payload = {
+      systemInstruction: {
+        parts: [{ text: systemInstruction }]
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: userPrompt }]
+        }
+      ],
+      generationConfig
+    };
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      const errMsg = data?.error?.message || `HTTP ${response.status} 오류가 발생했습니다.`;
+      throw new Error(`Gemini API 오류: ${errMsg}`);
+    }
+
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const text = parts
+      .map((p) => (typeof p.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+
+    if (!text) {
+      const finishReason = data?.candidates?.[0]?.finishReason;
+      throw new Error(`모델이 빈 응답을 반환했습니다.${finishReason ? ` (사유: ${finishReason})` : ''}`);
+    }
+
+    return text;
+  }
+
+  function parseJsonSafely(text) {
+    const cleaned = text
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    try {
+      return JSON.parse(cleaned);
+    } catch (_) {
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      }
+      throw new Error('팀장이 반환한 지시서 JSON 파싱에 실패했습니다.');
+    }
+  }
+
+  function buildTranscriptText(messages) {
+    if (!messages.length) return '(아직 발언 없음)';
+    return messages
+      .map((m) => `[턴 ${m.turn} · ${m.personaName}(${m.personaRole})]\n${m.content}`)
+      .join('\n\n---\n\n');
+  }
+
+  /* ------------------------------------------------------------------------
+     Autonomous Meeting Flow (Real Gemini API)
+     ------------------------------------------------------------------------ */
+  async function runRealMeeting(mission, turns, signal) {
+    const schedule = TURN_SCHEDULES[turns] || TURN_SCHEDULES[3];
+    const totalSteps = schedule.length + 1; // +1 for JSON dispatch
+
+    for (let i = 0; i < schedule.length; i++) {
+      const personaId = schedule[i];
+      const persona = PERSONAS[personaId];
+      const turnNumber = i + 1;
+      const isSecondAppearance = schedule.slice(0, i).includes(personaId);
+
+      setSpeakingState(personaId, isSecondAppearance ? persona.stageFollowup : persona.stageFirst);
+      updateMeetingProgress(i, totalSteps, `${turnNumber}/${schedule.length}턴 · ${persona.name} 발언 중`);
+
+      const userPrompt = buildTurnPrompt({
+        mission,
+        personaId,
+        turnNumber,
+        totalTurns: schedule.length,
+        isSecondAppearance,
+        history: project.messages
+      });
+
+      const reply = await callGemini({
+        systemInstruction: persona.systemPrompt,
+        userPrompt,
+        temperature: personaId === 'lead' ? 0.55 : 0.75,
+        signal
+      });
+
+      const msg = {
+        turn: turnNumber,
+        totalTurns: schedule.length,
+        personaId,
+        personaName: persona.name,
+        personaRole: persona.role,
+        content: reply,
+        timestamp: new Date().toISOString()
+      };
+
+      project.messages.push(msg);
+      saveProject();
+      appendMessageToFeed(msg);
+    }
+
+    // Final Step: Team Lead JSON Dispatch
+    setSpeakingState('lead', PERSONAS.lead.stageDispatch);
+    updateMeetingProgress(schedule.length, totalSteps, '외부 전문가 지시서 JSON 생성 중');
+
+    const dispatchSystemPrompt = [
+      '당신은 AI 팀의 팀장입니다.',
+      '방금 종료된 내부 자율 회의록을 바탕으로 외부 전문가 5곳(pickle, claude, muse, gpt, antigravity)에 배분할 맞춤형 지시서를 정확한 JSON 객체로만 출력하세요.',
+      '',
+      '각 외부 전문가 작성 지침:',
+      '1. pickle (외부 실행/전화/조회): 전화 문의, 예약, 거래처/매장 재고 확인, 직접 확인이 필요한 경우에만 needed=true. 실제 전화할 때 그대로 읽을 수 있는 자연스러운 대본 또는 체크리스트 지시문 작성.',
+      '2. claude (문장 다듬기/최종 검수 - 무료 한도 절약형): 문장 교정·카피라이팅 다듬기·논리 검수가 필요하면 needed=true. 무료 토큰 절약을 위해 불필요한 배경 설명이나 인사말을 빼고, 다듬어야 할 핵심 원고와 구체적 요청 조건만 담은 1회성 완결 프롬프트 작성 (가급적 1,400자 이내).',
+      '3. muse (창작 및 인스타·쓰레드 SNS 발행): SNS 발행이면 task_type="sns_publish" 및 platforms 배열에 해당 플랫폼("instagram", "threads") 포함. prompt에는 인스타그램 캡션(줄바꿈/해시태그 포함)과 쓰레드 타래 문구를 구분해 바로 발행 가능한 완성본 형태로 작성하고, media_guide에 이미지 비율/촬영 구도/카드뉴스 구성 가이드를 상세히 기재. SNS 외 창작 작업이면 task_type="creative", platforms=[].',
+      '4. gpt (웹 검색/브레인스토밍): 최신 트렌드 검색, 경쟁사 조사, 가격/팩트 조회, 추가 아이디어 확장이 필요하면 needed=true. 바로 검색·브레인스토밍할 수 있는 구체적 프롬프트 작성 (가급적 1,400자 이내).',
+      '5. antigravity (개발/코드 작성/웹앱 수정 및 배포): 웹사이트·랜딩페이지 제작, 코드 작성/버그 수정, 기능 추가, GitHub Pages 등 배포 작업이 필요한 경우에만 needed=true로 설정하고 기술 요구사항·화면 구성·배포 조건이 담긴 명확한 개발 지시서를 작성하세요. 개발·코딩·웹페이지 제작이 필요 없는 업무라면 반드시 needed=false로 설정하세요.',
+      '',
+      '필요 없는 전문가는 needed=false로 설정하고, task_summary는 "이번 미션에서는 필요하지 않음"처럼 짧게 기재하고 prompt는 빈 문자열("")로 두세요.'
+    ].join('\n');
+
+    const dispatchUserPrompt = [
+      `[오늘의 미션]`,
+      mission,
+      '',
+      `[내부 자율 회의 전체 회의록]`,
+      buildTranscriptText(project.messages),
+      '',
+      '위 회의 결론을 충실히 반영하여 지정된 JSON 스키마대로 외부 전문가 5곳의 지시서를 생성하세요.'
+    ].join('\n');
+
+    let dispatchRawText;
+    try {
+      dispatchRawText = await callGemini({
+        systemInstruction: dispatchSystemPrompt,
+        userPrompt: dispatchUserPrompt,
+        jsonMode: true,
+        useSchema: true,
+        temperature: 0.35,
+        signal
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') throw err;
+      // Retry without strict responseSchema in case a custom model doesn't support schema constraints
+      dispatchRawText = await callGemini({
+        systemInstruction: `${dispatchSystemPrompt}\n\n반드시 다음 키 구조를 지키세요: {"pickle":{"needed":boolean,"task_summary":string,"prompt":string},"claude":{"needed":boolean,"task_summary":string,"prompt":string},"muse":{"needed":boolean,"task_type":"sns_publish"|"creative","platforms":["instagram"|"threads"],"prompt":string,"media_guide":string},"gpt":{"needed":boolean,"task_summary":string,"prompt":string},"antigravity":{"needed":boolean,"task_summary":string,"prompt":string}}`,
+        userPrompt: dispatchUserPrompt,
+        jsonMode: true,
+        useSchema: false,
+        temperature: 0.35,
+        signal
+      });
+    }
+
+    const parsed = parseJsonSafely(dispatchRawText);
+    project.dispatch = normalizeDispatch(parsed);
+    project.dispatched = true;
+    project.museHandoffApplied = false;
+    saveProject();
+
+    updateMeetingProgress(totalSteps, totalSteps, '회의 및 지시서 배분 완료');
+  }
+
+  function buildTurnPrompt({ mission, personaId, turnNumber, totalTurns, isSecondAppearance, history }) {
+    const transcript = buildTranscriptText(history);
+
+    if (personaId === 'planner' && !isSecondAppearance) {
+      return [
+        `[오늘의 미션]\n${mission}`,
+        `\n현재 ${turnNumber}/${totalTurns}턴입니다.`,
+        '기획자로서 이 미션의 핵심 목표, 타겟, 초기 실행 계획, 필요한 콘텐츠/외부 확인 포인트를 구체적으로 제안해 주세요.'
+      ].join('\n');
+    }
+
+    if (personaId === 'reviewer' && !isSecondAppearance) {
+      return [
+        `[오늘의 미션]\n${mission}`,
+        `\n[이전 회의 발언]\n${transcript}`,
+        `\n현재 ${turnNumber}/${totalTurns}턴입니다.`,
+        '검수자로서 위 기획안의 빈틈·현실적 제약·메시지 약점을 날카롭게 짚고, 실질적인 보완 방향을 제시해 주세요.'
+      ].join('\n');
+    }
+
+    if (personaId === 'planner' && isSecondAppearance) {
+      return [
+        `[오늘의 미션]\n${mission}`,
+        `\n[이전 회의 발언]\n${transcript}`,
+        `\n현재 ${turnNumber}/${totalTurns}턴입니다.`,
+        '기획자로서 직전 검수자의 지적을 직접 반영해 수정된 실행안과 구체적인 카피/콘텐츠 골격을 보완해 주세요.'
+      ].join('\n');
+    }
+
+    if (personaId === 'reviewer' && isSecondAppearance) {
+      return [
+        `[오늘의 미션]\n${mission}`,
+        `\n[이전 회의 발언]\n${transcript}`,
+        `\n현재 ${turnNumber}/${totalTurns}턴입니다.`,
+        '검수자로서 보완된 기획안을 재점검하고, 팀장이 최종 결정하기 전에 꼭 확정해야 할 마지막 체크포인트를 짚어주세요.'
+      ].join('\n');
+    }
+
+    // Team Lead final turn
+    return [
+      `[오늘의 미션]\n${mission}`,
+      `\n[이전 회의 발언]\n${transcript}`,
+      `\n현재 마지막 ${turnNumber}/${totalTurns}턴입니다.`,
+      '팀장으로서 앞선 기획자와 검수자의 논의를 종합해 최종 실행안을 확정하고, 외부 전문가 5곳(피클·클로드·뮤즈·GPT·안티그래비티) 중 어디에 어떤 역할을 배분할지 최종 결정해 주세요.'
+    ].join('\n');
+  }
+
+  /* ------------------------------------------------------------------------
+     Demo Simulation Flow (Allows instant testing without API key)
+     ------------------------------------------------------------------------ */
+  async function runDemoMeeting(mission, turns, signal) {
+    const schedule = TURN_SCHEDULES[turns] || TURN_SCHEDULES[3];
+    const totalSteps = schedule.length + 1;
+    const topic = mission.trim() || '가을 신메뉴 말차 라떼 출시: 인스타·쓰레드 홍보 콘텐츠 제작, 인근 로스터리 원두 재고 전화 확인, 트렌드 키워드 리서치';
+    const isNeedAntigravity = /개발|코드|웹앱|웹페이지|랜딩|사이트|배포|SaaS|앱|기능|UI|버그|수정/i.test(topic);
+    const isNeedPickle = !/단순|글쓰기만|번역만/.test(topic);
+
+    const demoReplies = {
+      planner_1: [
+        `**목표 해석**: "${topic}"을(를) 오늘 안에 실행 가능한 단위로 쪼개어 홍보·검증·운영 준비를 동시에 끝내는 것이 핵심입니다.`,
+        '- **핵심 콘셉트**: 첫 문장에서 시선을 잡는 감각적인 후킹 + 실제 방문/구매로 이어지는 명확한 CTA(일정·혜택) 결합',
+        '- **채널 전략**: 인스타그램은 비주얼 중심 4:5 피드 캡션으로, 쓰레드는 제작 비하인드 3연속 타래로 톤을 분리',
+        isNeedAntigravity
+          ? '- **개발/웹 실행**: 홍보 링크가 연결될 웹앱·랜딩페이지 핵심 섹션 수정과 배포를 병행해 전환 동선을 끊기지 않게 설계'
+          : '- **선행 실행**: 현장/거래처 재고나 일정 확인을 먼저 마친 뒤 최종 공지 문구를 확정하는 흐름 제안'
+      ].join('\n'),
+      reviewer_1: [
+        '초안 방향은 깔끔하지만, 바로 발행하기 전에 **3가지 허점**을 보완해야 합니다.',
+        '- **팩트 누락 위험**: 재고·납품 일정이나 운영 시간 같은 변수가 확정되기 전에 홍보 문구를 쓰면 수정 비용이 커집니다. 외부 확인(전화/조회) 체크리스트부터 뽑아야 합니다.',
+        '- **표현의 평범함**: "신메뉴 출시", "많은 관심 부탁드립니다" 같은 상투적 표현은 피드에서 바로 스크롤됩니다. 클로드에 1회성으로 톤 교정을 맡겨 밀도를 높여야 합니다.',
+        isNeedAntigravity
+          ? '- **배포 검증 필수**: 웹페이지 수정 후 모바일 화면 깨짐이나 링크 오류가 있으면 유입이 그대로 이탈합니다. 안티그래비티에 반응형 검수와 배포 URL 확인까지 지시해야 합니다.'
+          : '- **검색 근거 부족**: 최근 일주일 내 유행하는 해시태그·키워드 데이터를 웹 검색으로 확인해 반영해야 도달률이 올라갑니다.'
+      ].join('\n'),
+      planner_2: [
+        '검수자 지적 전적으로 동의합니다. **선확인 → 카피 고도화 → 채널별 발행** 순서로 수정안을 정리했습니다.',
+        '- 외부 확인 항목은 3가지 핵심 질문(가용 수량, 수령 가능 시간, 단가 변동)으로 압축해 통화 1분 안에 끝나게 설계',
+        '- 인스타 캡션은 첫 2줄에 감각적 한 줄 + 핵심 정보 3줄 요약 구조로 변경하고, 쓰레드는 "준비하다가 겪은 디테일" 스토리텔링으로 전환'
+      ].join('\n'),
+      reviewer_2: [
+        '수정안의 순서와 질문 압축이 훨씬 현실적입니다. 마지막으로 **미디어 가이드 디테일**만 못 박고 마무리합시다.',
+        '- 인스타 첫 장은 자연광 클로즈업 4:5 세로 구도, 텍스트 오버레이 최소화',
+        '- 클로드 검수 프롬프트는 무료 한도를 아끼기 위해 배경 설명을 모두 빼고 원고와 수정 기준 3가지만 1회성으로 던지도록 확정하죠.'
+      ].join('\n'),
+      lead: [
+        '두 분 논의 잘 정리됐습니다. **최종 실행 방향을 확정**하고 외부 전문가 5곳에 업무를 배분합니다.',
+        `- **피클(${isNeedPickle ? '배분' : '생략'})**: ${isNeedPickle ? '거래처/현장 확인용 1분 통화 대본 전달 → 재고·일정 팩트 확보' : '이번 미션에서는 별도 전화 확인 불필요'}`,
+        '- **GPT(배분)**: 최신 트렌드 키워드 및 경쟁 사례 빠른 웹 검색',
+        '- **클로드(배분)**: 무료 한도 절약형 1회성 카피 교정 프롬프트로 문장 퀄리티 마감',
+        '- **뮤즈(배분)**: 인스타 캡션 + 쓰레드 3연속 타래 + 촬영 미디어 가이드 세팅 (클로드 교정본 나오면 버튼 한 번으로 본문 교체 후 발행)',
+        `- **안티그래비티(${isNeedAntigravity ? '배분' : '생략'})**: ${isNeedAntigravity ? '웹앱/랜딩페이지 코드 수정, 반응형 점검 및 실배포 전담' : '개발·코딩·웹페이지 제작이 필요 없는 업무로 이번 배분 제외'}`,
+        '\n지금 바로 우측 브릿지 카드에 맞춤형 지시서를 세팅합니다.'
+      ].join('\n')
+    };
+
+    for (let i = 0; i < schedule.length; i++) {
+      const personaId = schedule[i];
+      const persona = PERSONAS[personaId];
+      const turnNumber = i + 1;
+      const isSecond = schedule.slice(0, i).includes(personaId);
+
+      setSpeakingState(personaId, isSecond ? persona.stageFollowup : persona.stageFirst);
+      updateMeetingProgress(i, totalSteps, `${turnNumber}/${schedule.length}턴 · ${persona.name} 발언 중 (데모)`);
+
+      await sleep(750, signal);
+
+      const key = personaId === 'lead' ? 'lead' : `${personaId}_${isSecond ? 2 : 1}`;
+      const msg = {
+        turn: turnNumber,
+        totalTurns: schedule.length,
+        personaId,
+        personaName: persona.name,
+        personaRole: persona.role,
+        content: demoReplies[key],
+        timestamp: new Date().toISOString()
+      };
+
+      project.messages.push(msg);
+      saveProject();
+      appendMessageToFeed(msg);
+    }
+
+    setSpeakingState('lead', PERSONAS.lead.stageDispatch);
+    updateMeetingProgress(schedule.length, totalSteps, '외부 전문가 지시서 JSON 배분 중 (데모)');
+    await sleep(650, signal);
+
+    project.dispatch = normalizeDispatch({
+      pickle: {
+        needed: isNeedPickle,
+        task_summary: isNeedPickle ? '거래처·현장 핵심 일정 및 재고 1분 전화 확인' : '이번 미션에서는 외부 전화 확인 불필요',
+        prompt: isNeedPickle
+          ? `[전화 대본 — 목표: ${topic}]\n안녕하세요, 담당자님. 이번 주 진행 예정인 건 관련해서 3가지만 빠르게 확인차 연락드렸습니다.\n1) 이번 주 금요일까지 확보 가능한 수량(또는 예약 가능 시간대)이 어떻게 될까요?\n2) 긴급 추가 요청 시 마감 시간과 단가 변동이 있는지 궁금합니다.\n3) 최종 확정 회신은 오늘 오후 몇 시까지 드리면 될까요?\n\n[확인 후 기록 항목]\n- 담당자 성함 / 확정 수량·일정 / 특이사항`
+          : ''
+      },
+      claude: {
+        needed: true,
+        task_summary: 'SNS 발행 원고 톤앤매너 다듬기 및 첫 문장 후킹 강화 (1회성)',
+        prompt: `아래 SNS 초안을 담백하고 세련된 브랜드 톤으로 다듬어줘. 불필요한 설명 없이 [인스타 캡션]과 [쓰레드 타래] 최종본만 바로 출력해.\n\n[조건]\n- 과장된 감탄사("대박", "강추") 제거, 첫 2줄에서 시선 끌기\n- 인스타그램: 가독성 좋은 줄바꿈 + 관련 해시태그 6개\n- 쓰레드: 대화체 3연속 타래 (각 180자 이내)\n\n[미션 및 초안]\n주제: ${topic}\n초안: 이번 주 새롭게 준비한 소식을 공개합니다. 오래 테스트하며 디테일을 다듬었고 한정 수량으로 먼저 선보입니다. 주말 방문 전 일정 참고해 주세요.`
+      },
+      muse: {
+        needed: true,
+        task_type: 'sns_publish',
+        platforms: ['instagram', 'threads'],
+        prompt: `[인스타그램 캡션]\n기다리던 이번 주 새 소식, 드디어 꺼내놓습니다.\n\n수차례 테스트 끝에 가장 균형 잡힌 조합으로 완성했어요.\n이번 주말부터 한정 수량으로 먼저 만나보실 수 있습니다.\n\n• 주제: ${topic}\n• 포인트: 디테일에 집중한 첫 공개\n• 안내: 프로필 링크에서 상세 일정 확인\n\n#신메뉴 #주말추천 #브랜드기록 #한정수량 #오픈소식 #로컬트렌드\n\n---\n\n[쓰레드 3연속 타래]\n1/3 이번 주 내내 이것만 붙잡고 테스트했습니다. "${topic}" 준비하면서 가장 고민했던 한 가지를 공유해볼게요.\n\n2/3 화려한 설명보다 딱 첫 경험이 기억에 남게 만들고 싶었어요. 불필요한 요소는 덜어내고 핵심 디테일에 집중했습니다.\n\n3/3 이번 주말 첫 공개합니다. 혹시 가장 기대되는 포인트나 궁금한 점이 있다면 답글로 남겨주세요!`,
+        media_guide: '• 인스타 메인(4:5 세로): 자연광이 들어오는 창가에서 피사체 질감이 살아나는 클로즈업 1컷 (텍스트 오버레이 없음)\n• 인스타 2~3번 슬라이드: 준비 과정 디테일 컷 + 핵심 일정 미니멀 타이포 카드\n• 쓰레드 첨부: 현장감이 느껴지는 3~5초 무보정 숏클립 또는 비하인드 스냅 1장'
+      },
+      gpt: {
+        needed: true,
+        task_summary: '최신 트렌드 키워드·경쟁 사례 5개 웹 검색 요약',
+        prompt: `다음 주제와 관련해 최근 3개월 한국 시장(인스타그램·쓰레드 중심)에서 반응이 좋은 트렌드 키워드 8개와 참고할 만한 유사 캠페인 사례 3가지를 웹 검색으로 찾아 표로 정리해줘.\n\n주제: ${topic}\n출력 형식: 1) 추천 키워드/해시태그 8개 (이유 한 줄씩) 2) 벤치마크 사례 3개 (후킹 문구 특징 중심)`
+      },
+      antigravity: {
+        needed: isNeedAntigravity,
+        task_summary: isNeedAntigravity
+          ? '웹앱/랜딩페이지 핵심 UI 수정, 반응형 검수 및 배포'
+          : '개발·코딩·웹페이지 제작이 필요 없는 업무',
+        prompt: isNeedAntigravity
+          ? `[안티그래비티 개발 지시서 — 목표: ${topic}]\n1. 작업 범위:\n   - 메인 히어로 섹션에 런칭 핵심 메시지와 CTA 버튼(대기자 등록 / 체험하기) 반영\n   - 가격·주요 기능 비교 섹션의 모바일(390px) 반응형 레이아웃 점검 및 수정\n   - Open Graph(OG) 메타 태그 및 공유 미리보기 타이틀 최신화\n2. 검증 기준:\n   - 데스크톱/모바일 뷰포트에서 콘솔 에러 0건 및 가로 스크롤 없음 확인\n3. 산출물:\n   - 변경 사항 요약 및 배포 URL 회신`
+          : ''
+      }
+    });
+
+    project.dispatched = true;
+    project.isDemoSession = true;
+    project.museHandoffApplied = false;
+    saveProject();
+
+    updateMeetingProgress(totalSteps, totalSteps, '데모 회의 및 지시서 배분 완료');
+  }
+
+  /* ------------------------------------------------------------------------
+     Meeting Controller
+     ------------------------------------------------------------------------ */
+  async function startMeeting({ demo = false } = {}) {
+    if (isRunningMeeting) return;
+
+    let mission = el.missionInput.value.trim();
+    if (!mission) {
+      if (demo) {
+        mission = '가을 신메뉴 말차 라떼 출시: 인스타·쓰레드 홍보 콘텐츠 제작, 인근 로스터리 원두 재고 전화 확인, 트렌드 키워드 리서치';
+        el.missionInput.value = mission;
+      } else {
+        showToast('먼저 상단 목표 입력창에 오늘 처리할 업무나 주제를 입력해 주세요.', 'warning');
+        el.missionInput.focus();
+        return;
+      }
+    }
+
+    if (!demo && !settings.apiKey.trim()) {
+      showToast('Gemini API 키가 필요합니다. API 설정 모달을 열었습니다.', 'warning');
+      openModal('api-modal');
+      return;
+    }
+
+    const turns = Number(el.turnsSelect.value) || 3;
+
+    // Reset current session for new meeting
+    project = {
+      ...createEmptyProject(),
+      mission,
+      turns,
+      isDemoSession: demo
+    };
+    saveProject();
+
+    renderAll();
+
+    isRunningMeeting = true;
+    meetingAbortController = new AbortController();
+    updateRunningControls(true);
+    el.meetingProgressWrap.classList.remove('hidden');
+
+    try {
+      if (demo) {
+        await runDemoMeeting(mission, turns, meetingAbortController.signal);
+      } else {
+        await runRealMeeting(mission, turns, meetingAbortController.signal);
+      }
+
+      clearSpeakingState();
+      renderBridgeCards({ applyAutoCollapse: true });
+      appendDispatchNoticeToFeed();
+      updateMeetingStatusBadge(demo ? '데모 완료' : '회의 완료', 'pill--done');
+      showToast('자율 회의가 끝나고 외부 전문가 지시서가 자동 배분되었습니다.', 'success');
+    } catch (err) {
+      clearSpeakingState();
+      if (err.name === 'AbortError') {
+        updateMeetingStatusBadge('중지됨', 'pill--neutral');
+        showToast('자율 회의를 중지했습니다.', 'info');
+      } else {
+        updateMeetingStatusBadge('오류 발생', 'pill--neutral');
+        showToast(err.message || '회의 진행 중 오류가 발생했습니다.', 'error', 5000);
+      }
+    } finally {
+      isRunningMeeting = false;
+      meetingAbortController = null;
+      updateRunningControls(false);
+    }
+  }
+
+  function stopMeeting() {
+    if (meetingAbortController) {
+      meetingAbortController.abort();
+    }
+  }
+
+  function updateRunningControls(running) {
+    el.startMeetingBtn.classList.toggle('hidden', running);
+    el.stopMeetingBtn.classList.toggle('hidden', !running);
+    el.demoMeetingBtn.disabled = running;
+    el.missionInput.disabled = running;
+    el.turnsSelect.disabled = running;
+    el.resetProjectBtn.disabled = running;
+    el.synthesizeBtn.disabled = running;
+  }
+
+  /* ------------------------------------------------------------------------
+     Final Synthesis (최종 취합하기)
+     ------------------------------------------------------------------------ */
+  async function runFinalSynthesis() {
+    if (isRunningMeeting) return;
+
+    const hasMeeting = project.messages.length > 0;
+    const hasAnyResult = Object.values(project.results).some((v) => v.trim().length > 0);
+
+    if (!hasMeeting && !hasAnyResult) {
+      showToast('먼저 자율 회의를 실행하거나 외부 전문가 결과를 입력해 주세요.', 'warning');
+      return;
+    }
+
+    const useDemoSynthesis = !settings.apiKey.trim() && project.isDemoSession;
+    if (!useDemoSynthesis && !settings.apiKey.trim()) {
+      showToast('최종 취합을 위해 Gemini API 키를 설정해 주세요.', 'warning');
+      openModal('api-modal');
+      return;
+    }
+
+    openModal('report-modal');
+    el.reportLoading.classList.remove('hidden');
+    el.reportRendered.classList.add('hidden');
+    el.reportRaw.classList.add('hidden');
+    el.copyReportBtn.disabled = true;
+    el.downloadReportBtn.disabled = true;
+
+    try {
+      let markdownReport = '';
+
+      if (useDemoSynthesis) {
+        await sleep(800);
+        markdownReport = buildDemoSynthesisReport();
+      } else {
+        const systemPrompt = [
+          '당신은 AI 팀의 총괄 팀장입니다.',
+          '내부 자율 회의록과 사용자가 외부 전문가 5곳(피클, 클로드, 뮤즈, GPT, 안티그래비티)에서 받아 붙여넣은 실제 실행 결과물을 모두 취합하여, 바로 보관·공유·실행할 수 있는 완성도 높은 마크다운 문서를 작성하세요.',
+          '',
+          '문서 구성 가이드:',
+          '1. # 최종 실행 완성본 (미션 제목 반영)',
+          '2. ## 1. 핵심 요약 (Executive Summary) — 최종 방향과 핵심 성과/결정사항',
+          '3. ## 2. 최종 확정 원고 / 실행 산출물 — 클로드·뮤즈 결과, 안티그래비티 배포 URL/개발 산출물 및 회의 결정을 반영해 바로 활용할 수 있는 최종본',
+          '4. ## 3. 외부 전문가 취합 결과 — 피클(전화/확인), 클로드(검수), 뮤즈(발행/URL), GPT(리서치), 안티그래비티(개발/배포 URL/작업 메모)별로 입력된 결과 정리 (미입력 항목은 "미진행/추후 확인 필요"로 정직하게 표기)',
+          '5. ## 4. 다음 액션 체크리스트 — 남은 체크 항목을 `- [ ]` 체크박스로 정리',
+          '',
+          '규칙: 없는 사실을 지어내지 말고, 사용자가 붙여넣은 결과를 최우선 근거로 반영하세요.'
+        ].join('\n');
+
+        const userPrompt = [
+          `[프로젝트 미션]`,
+          project.mission || '(미션 미기재)',
+          '',
+          `[1. 내부 자율 회의록]`,
+          buildTranscriptText(project.messages),
+          '',
+          `[2. 외부 전문가 5곳 배분 지시서 & 실제 회신 결과]`,
+          formatExternalInputsForSynthesis()
+        ].join('\n');
+
+        markdownReport = await callGemini({
+          systemInstruction: systemPrompt,
+          userPrompt,
+          temperature: 0.45
+        });
+      }
+
+      project.finalReport = markdownReport;
+      saveProject();
+      displayReport(markdownReport);
+      el.viewReportBtn.classList.remove('hidden');
+      showToast('최종 완성본 보고서가 생성되었습니다.', 'success');
+    } catch (err) {
+      closeModal('report-modal');
+      showToast(err.message || '최종 취합 중 오류가 발생했습니다.', 'error', 5000);
+    } finally {
+      el.reportLoading.classList.add('hidden');
+      el.copyReportBtn.disabled = false;
+      el.downloadReportBtn.disabled = false;
+    }
+  }
+
+  function formatExternalInputsForSynthesis() {
+    const sections = [
+      {
+        label: '피클 (외부 실행/전화/조회)',
+        needed: project.dispatch.pickle.needed,
+        prompt: project.dispatch.pickle.prompt,
+        result: project.results.pickle
+      },
+      {
+        label: '클로드 (문장 다듬기/최종 검수)',
+        needed: project.dispatch.claude.needed,
+        prompt: project.dispatch.claude.prompt,
+        result: project.results.claude
+      },
+      {
+        label: `뮤즈 (창작/SNS 발행 · 플랫폼: ${project.dispatch.muse.platforms.join(', ') || '일반'})`,
+        needed: project.dispatch.muse.needed,
+        prompt: project.dispatch.muse.prompt,
+        media: project.dispatch.muse.media_guide,
+        result: project.results.muse
+      },
+      {
+        label: 'GPT (웹 검색/브레인스토밍)',
+        needed: project.dispatch.gpt.needed,
+        prompt: project.dispatch.gpt.prompt,
+        result: project.results.gpt
+      },
+      {
+        label: '안티그래비티 (개발/코드 작성/웹앱 수정 및 배포)',
+        needed: project.dispatch.antigravity.needed,
+        prompt: project.dispatch.antigravity.prompt,
+        result: project.results.antigravity
+      }
+    ];
+
+    return sections
+      .map((s) => {
+        const lines = [
+          `### ${s.label} (${s.needed ? '배분됨' : '작업 없음'})`,
+          `- 배분 지시서: ${s.prompt.trim() ? s.prompt.trim() : '(없음)'}`
+        ];
+        if (s.media) lines.push(`- 미디어 가이드: ${s.media.trim()}`);
+        lines.push(`- 사용자 회신/실행 결과: ${s.result.trim() ? s.result.trim() : '(아직 미입력)'}`);
+        return lines.join('\n');
+      })
+      .join('\n\n');
+  }
+
+  function buildDemoSynthesisReport() {
+    const r = project.results;
+    const finalCopy = r.claude.trim() || project.dispatch.muse.prompt.trim() || '(확정 원고 없음)';
+    const antigravityNeeded = project.dispatch.antigravity.needed;
+    const antigravityStatus = r.antigravity.trim()
+      ? '완료'
+      : (antigravityNeeded ? '미입력' : '작업 없음');
+    const antigravityNote = r.antigravity.trim()
+      ? r.antigravity.trim().replace(/\n/g, ' ')
+      : (antigravityNeeded ? '배포 URL / 작업 결과 메모 미입력' : '개발·코드 작업 불필요');
+
+    return [
+      `# 최종 완성본 보고서 — ${project.mission || '프로젝트'}`,
+      '',
+      `> 생성 시각: ${new Date().toLocaleString('ko-KR')} · 데모 모드 종합본 (실제 API 키 입력 시 Gemini 팀장이 심층 취합합니다)`,
+      '',
+      '## 1. 핵심 요약 (Executive Summary)',
+      `- **미션 목표**: ${project.mission}`,
+      `- **내부 합의 방향**: 선행 팩트 확인(피클) → 트렌드 보강(GPT) → 1회성 문장 고도화(클로드) → 인스타·쓰레드 분리 발행(뮤즈)${antigravityNeeded ? ' → 웹앱/랜딩 수정 및 배포(안티그래비티)' : ''} 파이프라인 확정`,
+      '',
+      '## 2. 최종 확정 원고 / 발행본',
+      '```text',
+      finalCopy,
+      '```',
+      '',
+      project.dispatch.muse.media_guide
+        ? `### 첨부 미디어 가이드\n${project.dispatch.muse.media_guide}\n`
+        : '',
+      r.antigravity.trim()
+        ? `### 개발 및 배포 산출물 (안티그래비티)\n${r.antigravity.trim()}\n`
+        : '',
+      '## 3. 외부 전문가별 취합 결과',
+      '| 전문가 | 상태 | 취합된 실행 결과 / 메모 |',
+      '| :--- | :--- | :--- |',
+      `| **피클 (Pickle)** | ${r.pickle.trim() ? '완료' : '미입력'} | ${(r.pickle.trim() || '외부 확인 결과 미입력').replace(/\n/g, ' ')} |`,
+      `| **클로드 (Claude)** | ${r.claude.trim() ? '완료' : '미입력'} | ${(r.claude.trim() ? '교정 원고 반영 완료' : '미입력')} |`,
+      `| **뮤즈 (Muse)** | ${r.muse.trim() ? '완료' : '미입력'} | ${(r.muse.trim() || '발행 URL / 완료 메모 미입력').replace(/\n/g, ' ')} |`,
+      `| **GPT** | ${r.gpt.trim() ? '완료' : '미입력'} | ${(r.gpt.trim() || '웹 리서치 결과 미입력').replace(/\n/g, ' ')} |`,
+      `| **안티그래비티 (Antigravity)** | ${antigravityStatus} | ${antigravityNote} |`,
+      '',
+      '## 4. 다음 액션 체크리스트',
+      `- [${r.pickle.trim() ? 'x' : ' '}] 피클 외부 확인 내용 최종 반영`,
+      `- [${r.claude.trim() ? 'x' : ' '}] 클로드 교정 원고 뮤즈 반영 확인`,
+      `- [${r.muse.trim() ? 'x' : ' '}] 인스타그램 · 쓰레드 예약 또는 즉시 발행 완료`,
+      `- [${r.gpt.trim() ? 'x' : ' '}] GPT 트렌드 키워드/해시태그 최종 점검`,
+      ...(antigravityNeeded || r.antigravity.trim()
+        ? [`- [${r.antigravity.trim() ? 'x' : ' '}] 안티그래비티 개발 수정 및 배포 URL 최종 확인`]
+        : [])
+    ].join('\n');
+  }
+
+  function displayReport(markdown) {
+    isRawReportMode = false;
+    el.reportRendered.innerHTML = renderMarkdownSafe(markdown);
+    el.reportRaw.value = markdown;
+    el.reportRendered.classList.remove('hidden');
+    el.reportRaw.classList.add('hidden');
+    el.toggleReportRawBtn.querySelector('span').textContent = '원본 마크다운';
+    el.reportModalMeta.textContent = `${project.mission ? `"${project.mission.slice(0, 48)}${project.mission.length > 48 ? '…' : ''}" · ` : ''}${formatTime()} 생성`;
+  }
+
+  /* ------------------------------------------------------------------------
+     Rendering Functions
+     ------------------------------------------------------------------------ */
+  function renderAll() {
+    renderHeaderStatus();
+    el.missionInput.value = project.mission;
+    el.turnsSelect.value = String(project.turns || 3);
+    renderMeetingFeed();
+    renderBridgeCards({ applyAutoCollapse: project.dispatched });
+    el.viewReportBtn.classList.toggle('hidden', !project.finalReport);
+    refreshIcons();
+  }
+
+  function renderHeaderStatus() {
+    const hasKey = settings.apiKey.trim().length > 0;
+    el.apiStatusDot.className = `status-dot ${hasKey ? 'status-dot--ready' : 'status-dot--idle'}`;
+    el.activeModelLabel.textContent = settings.model || DEFAULT_MODEL;
+  }
+
+  function updateMeetingStatusBadge(text, variantClass) {
+    el.meetingStatusBadge.textContent = text;
+    el.meetingStatusBadge.className = `pill ${variantClass}`;
+  }
+
+  function updateMeetingProgress(done, total, statusText) {
+    const pct = Math.min(100, Math.round((done / total) * 100));
+    el.meetingProgressBar.style.width = `${pct}%`;
+    updateMeetingStatusBadge(statusText, 'pill--running');
+  }
+
+  function setSpeakingState(personaId, stageText) {
+    const persona = PERSONAS[personaId];
+    el.personaChips.forEach((chip) => {
+      chip.classList.toggle('is-speaking', chip.dataset.persona === personaId);
+    });
+
+    el.typingAvatar.className = `msg-avatar msg-avatar--${personaId}`;
+    el.typingAvatar.innerHTML = `<i data-lucide="${persona.icon}"></i>`;
+    el.typingSpeakerName.textContent = `${persona.name} (${persona.en})`;
+    el.typingSpeakerStage.textContent = stageText;
+    el.typingIndicator.classList.remove('hidden');
+    refreshIcons();
+    scrollMeetingFeedToBottom();
+  }
+
+  function clearSpeakingState() {
+    el.personaChips.forEach((chip) => chip.classList.remove('is-speaking'));
+    el.typingIndicator.classList.add('hidden');
+  }
+
+  function renderMeetingFeed() {
+    el.meetingMessages.innerHTML = '';
+
+    if (!project.messages.length) {
+      el.meetingEmpty.classList.remove('hidden');
+      el.meetingProgressWrap.classList.add('hidden');
+      updateMeetingStatusBadge('대기 중', 'pill--neutral');
+      return;
+    }
+
+    el.meetingEmpty.classList.add('hidden');
+
+    if (project.mission) {
+      const banner = document.createElement('div');
+      banner.className = 'mission-banner';
+      banner.innerHTML = `
+        <span class="mission-banner__label">미션</span>
+        <div class="mission-banner__text"></div>
+      `;
+      banner.querySelector('.mission-banner__text').textContent = project.mission;
+      el.meetingMessages.appendChild(banner);
+    }
+
+    project.messages.forEach((msg) => appendMessageToFeed(msg, { skipScroll: true }));
+
+    if (project.dispatched) {
+      appendDispatchNoticeToFeed({ skipScroll: true });
+      updateMeetingStatusBadge(project.isDemoSession ? '데모 완료' : '회의 완료', 'pill--done');
+    } else {
+      updateMeetingStatusBadge('진행 기록', 'pill--neutral');
+    }
+
+    scrollMeetingFeedToBottom();
+  }
+
+  function appendMessageToFeed(msg, { skipScroll = false } = {}) {
+    el.meetingEmpty.classList.add('hidden');
+
+    // Ensure mission banner exists on first message
+    if (!el.meetingMessages.querySelector('.mission-banner') && project.mission) {
+      const banner = document.createElement('div');
+      banner.className = 'mission-banner';
+      banner.innerHTML = `
+        <span class="mission-banner__label">미션</span>
+        <div class="mission-banner__text"></div>
+      `;
+      banner.querySelector('.mission-banner__text').textContent = project.mission;
+      el.meetingMessages.appendChild(banner);
+    }
+
+    const persona = PERSONAS[msg.personaId] || PERSONAS.planner;
+    const card = document.createElement('article');
+    card.className = 'msg-card';
+    card.innerHTML = `
+      <div class="msg-avatar msg-avatar--${persona.id}" aria-hidden="true">
+        <i data-lucide="${persona.icon}"></i>
+      </div>
+      <div class="msg-bubble">
+        <div class="msg-bubble__header">
+          <div class="msg-bubble__who">
+            <span class="msg-bubble__name msg-bubble__name--${persona.id}">${persona.name}</span>
+            <span class="msg-bubble__role">${persona.role}</span>
+          </div>
+          <span class="msg-bubble__turn">턴 ${msg.turn}/${msg.totalTurns} · ${formatTime(msg.timestamp)}</span>
+        </div>
+        <div class="msg-bubble__content"></div>
+      </div>
+    `;
+
+    card.querySelector('.msg-bubble__content').innerHTML = renderMarkdownSafe(msg.content);
+    el.meetingMessages.appendChild(card);
+    refreshIcons();
+
+    if (!skipScroll) {
+      scrollMeetingFeedToBottom();
+    }
+  }
+
+  function appendDispatchNoticeToFeed({ skipScroll = false } = {}) {
+    if (el.meetingMessages.querySelector('.dispatch-notice')) return;
+    const activeCount = EXPERT_KEYS.filter(
+      (k) => project.dispatch[k]?.needed
+    ).length;
+
+    const notice = document.createElement('div');
+    notice.className = 'dispatch-notice';
+    notice.innerHTML = `
+      <i data-lucide="check-circle-2" aria-hidden="true"></i>
+      <span>팀장이 외부 전문가 <strong>${activeCount}곳</strong>에 맞춤형 지시서를 배분했습니다. 우측 브릿지 패널에서 실행 후 결과를 붙여넣어 주세요.</span>
+    `;
+    el.meetingMessages.appendChild(notice);
+    refreshIcons();
+
+    if (!skipScroll) {
+      scrollMeetingFeedToBottom();
+    }
+  }
+
+  function scrollMeetingFeedToBottom() {
+    requestAnimationFrame(() => {
+      el.meetingFeed.scrollTop = el.meetingFeed.scrollHeight;
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     Bridge Cards Rendering
+     ------------------------------------------------------------------------ */
+  function renderBridgeCards({ applyAutoCollapse = false } = {}) {
+    let activeCount = 0;
+
+    EXPERT_KEYS.forEach((key) => {
+      const data = project.dispatch[key];
+      const card = el.expertCards[key];
+      const pill = el.statusPills[key];
+      const summaryEl = el.summaries[key];
+      const promptEl = el.prompts[key];
+      const resultEl = el.results[key];
+
+      promptEl.value = data.prompt || '';
+      resultEl.value = project.results[key] || '';
+
+      if (key === 'muse') {
+        el.museMediaGuide.value = data.media_guide || '';
+        el.museHandoffBadge.classList.toggle('hidden', !project.museHandoffApplied);
+        renderMusePlatformBadges(data);
+      }
+
+      if (!project.dispatched) {
+        card.classList.remove('is-not-needed');
+        pill.textContent = '대기';
+        pill.className = 'pill pill--muted';
+        const defaultSummaries = {
+          pickle: '회의 종료 후 실행 지시서가 배분됩니다',
+          claude: '회의 종료 후 1회성 핵심 검수 프롬프트가 배분됩니다',
+          muse: '회의 종료 후 SNS 발행 지시서와 미디어 가이드가 배분됩니다',
+          gpt: '회의 종료 후 웹 리서치·아이디어 프롬프트가 배분됩니다',
+          antigravity: '회의 종료 후 개발·코드 수정 및 배포 지시서가 배분됩니다'
+        };
+        summaryEl.textContent = defaultSummaries[key];
+        if (applyAutoCollapse) {
+          setCardCollapsed(card, true);
+        }
+      } else if (data.needed) {
+        activeCount++;
+        card.classList.remove('is-not-needed');
+        const hasResult = (project.results[key] || '').trim().length > 0;
+        pill.textContent = hasResult ? '결과 입력됨' : '작업 배분됨';
+        pill.className = `pill ${hasResult ? 'pill--done' : 'pill--active'}`;
+
+        if (key === 'muse') {
+          summaryEl.textContent =
+            data.task_type === 'sns_publish'
+              ? 'SNS 발행 전용 지시서와 미디어 가이드가 준비되었습니다'
+              : '창작 작업 지시서가 준비되었습니다';
+        } else {
+          summaryEl.textContent = data.task_summary || '맞춤형 지시서가 준비되었습니다';
+        }
+
+        if (applyAutoCollapse) {
+          setCardCollapsed(card, false);
+        }
+      } else {
+        card.classList.add('is-not-needed');
+        pill.textContent = '이번 작업 없음';
+        pill.className = 'pill pill--skip';
+        summaryEl.textContent =
+          (key !== 'muse' && data.task_summary)
+            ? data.task_summary
+            : '이번 작업 없음 (클릭하여 수동으로 펼칠 수 있습니다)';
+
+        if (applyAutoCollapse) {
+          setCardCollapsed(card, true);
+        }
+      }
+
+      updateResultIndicator(key);
+    });
+
+    updateCharCounter('claude');
+    updateCharCounter('gpt');
+    updateResultsCounter();
+    updateToggleAllButtonLabel();
+
+    if (!project.dispatched) {
+      el.dispatchSummaryBadge.textContent = '배분 대기';
+      el.dispatchSummaryBadge.className = 'pill pill--neutral';
+    } else {
+      el.dispatchSummaryBadge.textContent = `${activeCount} / ${EXPERT_KEYS.length} 활성화`;
+      el.dispatchSummaryBadge.className = 'pill pill--active';
+    }
+  }
+
+  function renderMusePlatformBadges(museData) {
+    el.musePlatformBadges.innerHTML = '';
+    if (!project.dispatched || !museData.needed) return;
+
+    if (museData.task_type === 'sns_publish') {
+      const platforms = museData.platforms.length ? museData.platforms : ['instagram', 'threads'];
+      platforms.forEach((p) => {
+        const badge = document.createElement('span');
+        if (p === 'instagram') {
+          badge.className = 'platform-badge platform-badge--instagram';
+          badge.textContent = '[인스타]';
+        } else if (p === 'threads') {
+          badge.className = 'platform-badge platform-badge--threads';
+          badge.textContent = '[쓰레드]';
+        }
+        el.musePlatformBadges.appendChild(badge);
+      });
+    } else {
+      const badge = document.createElement('span');
+      badge.className = 'platform-badge platform-badge--creative';
+      badge.textContent = '[창작]';
+      el.musePlatformBadges.appendChild(badge);
+    }
+  }
+
+  function setCardCollapsed(card, collapsed) {
+    card.classList.toggle('is-collapsed', collapsed);
+    const header = card.querySelector('.expert-card__header');
+    if (header) {
+      header.setAttribute('aria-expanded', String(!collapsed));
+    }
+  }
+
+  function updateToggleAllButtonLabel() {
+    const cards = Object.values(el.expertCards);
+    const allExpanded = cards.every((c) => !c.classList.contains('is-collapsed'));
+    el.toggleAllCardsBtn.querySelector('span').textContent = allExpanded ? '모두 접기' : '모두 펼치기';
+  }
+
+  function updateCharCounter(key) {
+    const text = el.prompts[key].value || '';
+    const counter = key === 'claude' ? el.claudeCharCount : el.gptCharCount;
+    const len = text.length;
+    counter.textContent = len > DEEP_LINK_MAX_CHARS
+      ? `${len.toLocaleString()}자 · 1,500자 초과`
+      : `${len.toLocaleString()}자`;
+    counter.classList.toggle('is-over', len > DEEP_LINK_MAX_CHARS);
+  }
+
+  function updateResultIndicator(key) {
+    const filled = (el.results[key].value || '').trim().length > 0;
+    const ind = el.resultIndicators[key];
+    ind.textContent = filled ? '입력 완료' : '미입력';
+    ind.classList.toggle('is-filled', filled);
+
+    if (project.dispatched && project.dispatch[key].needed) {
+      const pill = el.statusPills[key];
+      pill.textContent = filled ? '결과 입력됨' : '작업 배분됨';
+      pill.className = `pill ${filled ? 'pill--done' : 'pill--active'}`;
+    }
+  }
+
+  function updateResultsCounter() {
+    const filledCount = EXPERT_KEYS.filter(
+      (k) => (project.results[k] || '').trim().length > 0
+    ).length;
+    el.resultsCountText.textContent = `${filledCount} / ${EXPERT_KEYS.length}`;
+  }
+
+  /* ------------------------------------------------------------------------
+     External Tool Deep-Links & Claude -> Muse Handoff
+     ------------------------------------------------------------------------ */
+  async function openExternalWithPrompt({ serviceName, baseUrl, queryUrlPrefix, prompt }) {
+    const trimmed = prompt.trim();
+    if (!trimmed) {
+      showToast(`${serviceName}에 보낼 프롬프트가 비어 있습니다.`, 'warning');
+      return;
+    }
+
+    const copied = await copyToClipboard(trimmed);
+
+    if (trimmed.length > DEEP_LINK_MAX_CHARS) {
+      window.open(baseUrl, '_blank', 'noopener,noreferrer');
+      showToast(
+        `프롬프트가 1,500자를 초과(${trimmed.length.toLocaleString()}자)해 클립보드에 복사했습니다. 열린 ${serviceName} 창에 Ctrl+V로 붙여넣어 주세요.`,
+        'warning',
+        5200
+      );
+      return;
+    }
+
+    const targetUrl = `${queryUrlPrefix}${encodeURIComponent(trimmed)}`;
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    showToast(
+      copied
+        ? `프롬프트를 복사하고 ${serviceName} 새 탭을 열었습니다.`
+        : `${serviceName} 새 탭을 열었습니다.`,
+      'success'
+    );
+  }
+
+  function applyClaudeResultToMuse() {
+    const claudeResult = el.results.claude.value.trim();
+    if (!claudeResult) {
+      showToast('먼저 클로드의 [결과 붙여넣기] 칸에 다듬어진 문장을 입력해 주세요.', 'warning');
+      el.results.claude.focus();
+      return;
+    }
+
+    project.dispatch.muse.prompt = claudeResult;
+    project.dispatch.muse.needed = true;
+    project.museHandoffApplied = true;
+    saveProject();
+
+    el.prompts.muse.value = claudeResult;
+    el.museHandoffBadge.classList.remove('hidden');
+
+    const museCard = el.expertCards.muse;
+    museCard.classList.remove('is-not-needed');
+    setCardCollapsed(museCard, false);
+    updateToggleAllButtonLabel();
+
+    if (project.dispatched) {
+      const filled = (project.results.muse || '').trim().length > 0;
+      el.statusPills.muse.textContent = filled ? '결과 입력됨' : '작업 배분됨';
+      el.statusPills.muse.className = `pill ${filled ? 'pill--done' : 'pill--active'}`;
+    }
+
+    museCard.classList.remove('flash-highlight');
+    void museCard.offsetWidth; // trigger reflow for animation replay
+    museCard.classList.add('flash-highlight');
+    museCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    showToast('클로드 결과를 뮤즈 발행 본문에 즉시 덮어씌웠습니다.', 'success');
+  }
+
+  /* ------------------------------------------------------------------------
+     Modal Controls
+     ------------------------------------------------------------------------ */
+  function openModal(modalId) {
+    const modal = document.getElementById(modalId);
+    if (!modal) return;
+
+    if (modalId === 'api-modal') {
+      el.apiKeyInput.value = settings.apiKey;
+      el.apiKeyInput.type = 'password';
+      if (PRESET_MODELS.includes(settings.model)) {
+        el.modelSelect.value = settings.model;
+        el.customModelGroup.classList.add('hidden');
+        el.customModelInput.value = '';
+      } else {
+        el.modelSelect.value = 'custom';
+        el.customModelGroup.classList.remove('hidden');
+        el.customModelInput.value = settings.model;
+      }
+    }
+
+    modal.classList.remove('hidden');
+    refreshIcons();
+  }
+
+  function closeModal(modalId) {
+    const modal = document.getElementById(modalId);
+    if (modal) modal.classList.add('hidden');
+  }
+
+  /* ------------------------------------------------------------------------
+     Event Listeners Binding
+     ------------------------------------------------------------------------ */
+  function bindEvents() {
+    // Mission submit
+    el.missionForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      startMeeting({ demo: false });
+    });
+
+    el.demoMeetingBtn.addEventListener('click', () => {
+      startMeeting({ demo: true });
+    });
+
+    el.stopMeetingBtn.addEventListener('click', stopMeeting);
+
+    el.missionInput.addEventListener('input', () => {
+      project.mission = el.missionInput.value;
+      saveProject();
+    });
+
+    el.turnsSelect.addEventListener('change', () => {
+      project.turns = Number(el.turnsSelect.value) || 3;
+      saveProject();
+    });
+
+    // Sample mission quick-fill chips
+    el.sampleChips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const sample = chip.dataset.sample || '';
+        el.missionInput.value = sample;
+        project.mission = sample;
+        saveProject();
+        el.missionInput.focus();
+        showToast('예시 미션이 입력되었습니다. [자율 회의 시작] 또는 [데모 체험]을 눌러보세요.', 'info');
+      });
+    });
+
+    // Reset Project
+    el.resetProjectBtn.addEventListener('click', () => {
+      if (isRunningMeeting) return;
+      const hasData =
+        project.mission.trim() ||
+        project.messages.length > 0 ||
+        Object.values(project.results).some((v) => v.trim());
+
+      if (hasData && !window.confirm('현재 회의록과 외부 전문가 카드 내용을 모두 초기화할까요?\n(저장된 Gemini API 설정은 유지됩니다.)')) {
+        return;
+      }
+
+      project = createEmptyProject();
+      saveProject();
+      renderAll();
+      showToast('새 프로젝트로 초기화되었습니다.', 'info');
+      el.missionInput.focus();
+    });
+
+    // Collapsible Expert Cards (Click & Keyboard)
+    Object.values(el.expertCards).forEach((card) => {
+      const header = card.querySelector('.expert-card__header');
+      const toggle = () => {
+        const nextCollapsed = !card.classList.contains('is-collapsed');
+        setCardCollapsed(card, nextCollapsed);
+        updateToggleAllButtonLabel();
+      };
+      header.addEventListener('click', toggle);
+      header.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggle();
+        }
+      });
+    });
+
+    // Expand / Collapse All Cards
+    el.toggleAllCardsBtn.addEventListener('click', () => {
+      const cards = Object.values(el.expertCards);
+      const allExpanded = cards.every((c) => !c.classList.contains('is-collapsed'));
+      cards.forEach((c) => setCardCollapsed(c, allExpanded));
+      updateToggleAllButtonLabel();
+    });
+
+    // Live Sync for Prompt & Result Textareas
+    EXPERT_KEYS.forEach((key) => {
+      el.prompts[key].addEventListener('input', () => {
+        project.dispatch[key].prompt = el.prompts[key].value;
+        if (key === 'claude' || key === 'gpt') updateCharCounter(key);
+        saveProject();
+      });
+
+      el.results[key].addEventListener('input', () => {
+        project.results[key] = el.results[key].value;
+        updateResultIndicator(key);
+        updateResultsCounter();
+        saveProject();
+      });
+    });
+
+    el.museMediaGuide.addEventListener('input', () => {
+      project.dispatch.muse.media_guide = el.museMediaGuide.value;
+      saveProject();
+    });
+
+    // Card 1: Pickle Copy
+    el.pickleCopyBtn.addEventListener('click', async () => {
+      const text = el.prompts.pickle.value.trim();
+      if (!text) {
+        showToast('복사할 피클 지시문이 비어 있습니다.', 'warning');
+        return;
+      }
+      const ok = await copyToClipboard(text);
+      showToast(ok ? '피클 전화 대본/지시문을 복사했습니다.' : '복사에 실패했습니다.', ok ? 'success' : 'error');
+    });
+
+    // Card 2: Claude Copy, Open, and Handoff to Muse
+    el.claudeCopyBtn.addEventListener('click', async () => {
+      const text = el.prompts.claude.value.trim();
+      if (!text) {
+        showToast('복사할 클로드 프롬프트가 비어 있습니다.', 'warning');
+        return;
+      }
+      const ok = await copyToClipboard(text);
+      showToast(ok ? '클로드 프롬프트를 복사했습니다.' : '복사에 실패했습니다.', ok ? 'success' : 'error');
+    });
+
+    el.claudeOpenBtn.addEventListener('click', () => {
+      openExternalWithPrompt({
+        serviceName: '클로드',
+        baseUrl: 'https://claude.ai/new',
+        queryUrlPrefix: 'https://claude.ai/new?q=',
+        prompt: el.prompts.claude.value
+      });
+    });
+
+    el.claudeToMuseBtn.addEventListener('click', applyClaudeResultToMuse);
+
+    // Card 3: Muse Copy Publishing Brief
+    el.museCopyBtn.addEventListener('click', async () => {
+      const body = el.prompts.muse.value.trim();
+      const media = el.museMediaGuide.value.trim();
+      if (!body && !media) {
+        showToast('복사할 뮤즈 발행 지시서가 비어 있습니다.', 'warning');
+        return;
+      }
+      const fullText = media
+        ? `${body}\n\n[첨부 미디어 가이드]\n${media}`
+        : body;
+      const ok = await copyToClipboard(fullText);
+      showToast(ok ? '뮤즈 발행 지시서(본문 + 미디어 가이드)를 복사했습니다.' : '복사에 실패했습니다.', ok ? 'success' : 'error');
+    });
+
+    // Card 4: GPT Copy & Open
+    el.gptCopyBtn.addEventListener('click', async () => {
+      const text = el.prompts.gpt.value.trim();
+      if (!text) {
+        showToast('복사할 GPT 프롬프트가 비어 있습니다.', 'warning');
+        return;
+      }
+      const ok = await copyToClipboard(text);
+      showToast(ok ? 'GPT 프롬프트를 복사했습니다.' : '복사에 실패했습니다.', ok ? 'success' : 'error');
+    });
+
+    el.gptOpenBtn.addEventListener('click', () => {
+      openExternalWithPrompt({
+        serviceName: 'GPT',
+        baseUrl: 'https://chatgpt.com',
+        queryUrlPrefix: 'https://chatgpt.com/?q=',
+        prompt: el.prompts.gpt.value
+      });
+    });
+
+    // Card 5: Antigravity Copy & Open
+    el.antigravityCopyBtn.addEventListener('click', async () => {
+      const text = el.prompts.antigravity.value.trim();
+      if (!text) {
+        showToast('복사할 안티그래비티 개발 지시서가 비어 있습니다.', 'warning');
+        return;
+      }
+      const ok = await copyToClipboard(text);
+      showToast(ok ? '안티그래비티 개발 지시서를 복사했습니다.' : '복사에 실패했습니다.', ok ? 'success' : 'error');
+    });
+
+    el.antigravityOpenBtn.addEventListener('click', async () => {
+      const text = el.prompts.antigravity.value.trim();
+      if (text) {
+        const copied = await copyToClipboard(text);
+        window.open(ANTIGRAVITY_REMOTE_URL, '_blank', 'noopener,noreferrer');
+        showToast(
+          copied
+            ? '개발 지시서를 복사하고 안티그래비티 새 탭을 열었습니다. 열린 창에 Ctrl+V로 붙여넣어 주세요.'
+            : '안티그래비티 새 탭을 열었습니다.',
+          'success',
+          4200
+        );
+      } else {
+        window.open(ANTIGRAVITY_REMOTE_URL, '_blank', 'noopener,noreferrer');
+        showToast('지시서가 비어 있어 안티그래비티 새 탭만 열었습니다.', 'info');
+      }
+    });
+
+    // Synthesis Footer
+    el.synthesizeBtn.addEventListener('click', runFinalSynthesis);
+    el.viewReportBtn.addEventListener('click', () => {
+      if (!project.finalReport) return;
+      displayReport(project.finalReport);
+      openModal('report-modal');
+    });
+
+    // API Settings Modal
+    el.apiSettingsBtn.addEventListener('click', () => openModal('api-modal'));
+
+    el.modelSelect.addEventListener('change', () => {
+      const isCustom = el.modelSelect.value === 'custom';
+      el.customModelGroup.classList.toggle('hidden', !isCustom);
+      if (isCustom) el.customModelInput.focus();
+    });
+
+    el.toggleKeyVisibility.addEventListener('click', () => {
+      const isHidden = el.apiKeyInput.type === 'password';
+      el.apiKeyInput.type = isHidden ? 'text' : 'password';
+      el.toggleKeyVisibility.innerHTML = `<i data-lucide="${isHidden ? 'eye-off' : 'eye'}"></i>`;
+      refreshIcons();
+    });
+
+    el.clearApiKeyBtn.addEventListener('click', () => {
+      settings.apiKey = '';
+      el.apiKeyInput.value = '';
+      saveSettings();
+      renderHeaderStatus();
+      showToast('저장된 Gemini API 키를 삭제했습니다.', 'info');
+    });
+
+    el.apiSettingsForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const key = el.apiKeyInput.value.trim();
+      const chosenModel =
+        el.modelSelect.value === 'custom'
+          ? el.customModelInput.value.trim() || DEFAULT_MODEL
+          : el.modelSelect.value;
+
+      settings.apiKey = key;
+      settings.model = chosenModel;
+      saveSettings();
+      renderHeaderStatus();
+      closeModal('api-modal');
+      showToast(`API 설정이 저장되었습니다 (모델: ${chosenModel}).`, 'success');
+    });
+
+    // Report Modal Actions
+    el.toggleReportRawBtn.addEventListener('click', () => {
+      isRawReportMode = !isRawReportMode;
+      el.reportRendered.classList.toggle('hidden', isRawReportMode);
+      el.reportRaw.classList.toggle('hidden', !isRawReportMode);
+      el.toggleReportRawBtn.querySelector('span').textContent = isRawReportMode ? '렌더링 보기' : '원본 마크다운';
+    });
+
+    el.copyReportBtn.addEventListener('click', async () => {
+      const md = project.finalReport || el.reportRaw.value;
+      if (!md) return;
+      const ok = await copyToClipboard(md);
+      showToast(ok ? '최종 보고서(마크다운) 전체를 복사했습니다.' : '복사에 실패했습니다.', ok ? 'success' : 'error');
+    });
+
+    el.downloadReportBtn.addEventListener('click', () => {
+      const md = project.finalReport || el.reportRaw.value;
+      if (!md) return;
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `AI팀_최종보고서_${dateStr}.md`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('마크다운 파일(.md)을 저장했습니다.', 'success');
+    });
+
+    // Modal Backdrop & Close Buttons + Escape key
+    document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
+    });
+
+    [el.apiModal, el.reportModal].forEach((backdrop) => {
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) backdrop.classList.add('hidden');
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeModal('api-modal');
+        closeModal('report-modal');
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     PWA Service Worker Registration
+     ------------------------------------------------------------------------ */
+  function registerServiceWorker() {
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {
+          // Ignore registration issues in unsupported preview environments
+        });
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Initialize
+     ------------------------------------------------------------------------ */
+  function init() {
+    bindEvents();
+    renderAll();
+    registerServiceWorker();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
