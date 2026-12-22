@@ -22,13 +22,13 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" />
 
   <!-- Styles -->
-  <link rel="stylesheet" href="./styles.css?v=6" />
+  <link rel="stylesheet" href="./styles.css?v=7" />
 
   <!-- Libraries: Lucide Icons, Marked (Markdown), DOMPurify -->
   <script defer src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
-  <script defer src="./app.js?v=6"></script>
+  <script defer src="./app.js?v=7"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -234,11 +234,22 @@
         <!-- 회의실 하단 채팅 입력 및 지시서 재배포 영역 -->
         <div class="meeting-composer" aria-label="총괄 의견 입력 및 지시서 재배포">
           <div class="meeting-composer__toolbar">
-            <div id="chat-target-chips" class="target-chips" role="radiogroup" aria-label="응답 대상 선택">
-              <button type="button" class="target-chip is-active" data-target="all" role="radio" aria-checked="true">전체 토론</button>
-              <button type="button" class="target-chip target-chip--planner" data-target="planner" role="radio" aria-checked="false">@기획자</button>
-              <button type="button" class="target-chip target-chip--reviewer" data-target="reviewer" role="radio" aria-checked="false">@검수자</button>
-              <button type="button" class="target-chip target-chip--lead" data-target="lead" role="radio" aria-checked="false">@팀장</button>
+            <div class="meeting-composer__left">
+              <div id="chat-target-chips" class="target-chips" role="radiogroup" aria-label="응답 대상 선택">
+                <button type="button" class="target-chip is-active" data-target="all" role="radio" aria-checked="true">전체 토론</button>
+                <button type="button" class="target-chip target-chip--planner" data-target="planner" role="radio" aria-checked="false">@기획자</button>
+                <button type="button" class="target-chip target-chip--reviewer" data-target="reviewer" role="radio" aria-checked="false">@검수자</button>
+                <button type="button" class="target-chip target-chip--lead" data-target="lead" role="radio" aria-checked="false">@팀장</button>
+              </div>
+
+              <div id="debate-depth-wrap" class="debate-depth-wrap">
+                <label for="debate-depth-select" class="sr-only">전체 토론 깊이 선택</label>
+                <select id="debate-depth-select" class="debate-depth-select" aria-label="전체 토론 깊이" title="전체 토론 시 진행할 최대 라운드 깊이">
+                  <option value="1">1R (빠르게)</option>
+                  <option value="2" selected>2R (기본)</option>
+                  <option value="4">합의까지 (최대 4R)</option>
+                </select>
+              </div>
             </div>
 
             <button

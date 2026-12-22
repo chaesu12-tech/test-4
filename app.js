@@ -323,6 +323,7 @@
   let meetingAbortController = null;
   let isRawReportMode = false;
   let selectedChatTarget = 'all';
+  let selectedDebateDepth = 2;
   let pendingMissionImages = [];
   let pendingChatImages = [];
   let storageQuotaWarned = false;
@@ -363,6 +364,8 @@
     personaChips: document.querySelectorAll('.persona-chip'),
     sampleChips: document.querySelectorAll('.sample-chip'),
     chatTargetChips: document.querySelectorAll('#chat-target-chips .target-chip'),
+    debateDepthWrap: document.getElementById('debate-depth-wrap'),
+    debateDepthSelect: document.getElementById('debate-depth-select'),
     redispatchBtn: document.getElementById('redispatch-btn'),
     chatImagePreview: document.getElementById('chat-image-preview'),
     chatForm: document.getElementById('chat-form'),
@@ -536,7 +539,7 @@
 
     const personaId = PERSONAS[raw.personaId] ? raw.personaId : 'planner';
     const persona = PERSONAS[personaId];
-    return {
+    const merged = {
       role: 'assistant',
       turn: Number(raw.turn) || (index + 1),
       totalTurns: Number(raw.totalTurns) || 3,
@@ -548,6 +551,21 @@
       images,
       timestamp: typeof raw.timestamp === 'string' && raw.timestamp ? raw.timestamp : new Date().toISOString()
     };
+
+    if (Number.isInteger(Number(raw.debateRound)) && Number(raw.debateRound) > 0) {
+      merged.debateRound = Number(raw.debateRound);
+    }
+    if (Number.isInteger(Number(raw.debateMaxRounds)) && Number(raw.debateMaxRounds) > 0) {
+      merged.debateMaxRounds = Number(raw.debateMaxRounds);
+    }
+    if (typeof raw.debateFocus === 'string' && raw.debateFocus.trim()) {
+      merged.debateFocus = raw.debateFocus.trim();
+    }
+    if (raw.isConclusion === true) {
+      merged.isConclusion = true;
+    }
+
+    return merged;
   }
 
   function safeMergeProject(parsed) {
@@ -1870,14 +1888,26 @@
       generationConfig
     };
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal
-    });
+    let response;
+    let data = {};
 
-    const data = await response.json().catch(() => ({}));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal
+      });
+
+      data = await response.json().catch(() => ({}));
+
+      if (response.status === 429 && attempt === 0) {
+        showToast('요청 한도(429)에 도달해 약 3초 후 자동으로 1회 재시도합니다…', 'info', 3200);
+        await sleep(3000, signal);
+        continue;
+      }
+      break;
+    }
 
     if (!response.ok) {
       const errMsg = data?.error?.message || `HTTP ${response.status} 오류가 발생했습니다.`;
@@ -1929,20 +1959,63 @@
     }
   }
 
+  function stripDebateControlTags(text) {
+    if (typeof text !== 'string') return '';
+    return text
+      .replace(/`?\[\[\s*STATUS\s*:[^\]]*\]\]`?/gi, '')
+      .replace(/`?\[\[\s*NEXT_FOCUS\s*:[^\]]*\]\]`?/gi, '')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function parseLeadDebateControl(rawText, { round, maxRounds }) {
+    const text = typeof rawText === 'string' ? rawText : '';
+    const statusMatch = text.match(/\[\[\s*STATUS\s*:\s*(CONTINUE|CONCLUDE)\s*\]\]/i);
+    const focusMatch = text.match(/\[\[\s*NEXT_FOCUS\s*:\s*([^\]]+?)\s*\]\]/i);
+
+    const cleanText = stripDebateControlTags(text);
+    const isFinalRound = round >= maxRounds;
+
+    let status;
+    if (isFinalRound) {
+      status = 'CONCLUDE';
+    } else if (statusMatch) {
+      status = statusMatch[1].toUpperCase() === 'CONCLUDE' ? 'CONCLUDE' : 'CONTINUE';
+    } else {
+      // Safe fallback when control tag is omitted: continue if not final round, conclude if final round
+      status = 'CONTINUE';
+    }
+
+    const nextFocus =
+      status === 'CONTINUE'
+        ? (focusMatch && focusMatch[1].trim()
+            ? focusMatch[1].trim()
+            : '직전 라운드 미해결 쟁점 보완 및 최종 실행안 합의')
+        : '';
+
+    return { cleanText, status, nextFocus };
+  }
+
   function buildTranscriptText(messages) {
     if (!messages.length) return '(아직 발언 없음)';
     return messages
       .map((m) => {
+        const cleanBody = stripDebateControlTags(m.content || '');
         if (m.role === 'user' || m.personaId === 'user') {
           const targetLabel = CHAT_TARGET_LABELS[m.target] || '전체 토론';
           const imgMeta =
             Array.isArray(m.images) && m.images.length
               ? `\n[이미지 첨부됨 ${m.images.length}장: ${m.images.map((im) => im.name || '이미지').join(', ')}]`
               : '';
-          return `[사용자 발언 · 나 (총괄) · 대상: ${targetLabel}]\n${m.content}${imgMeta}`;
+          return `[사용자 발언 · 나 (총괄) · 대상: ${targetLabel}]\n${cleanBody}${imgMeta}`;
         }
-        const tag = m.isFollowup ? '추가 응답' : `턴 ${m.turn}`;
-        return `[${tag} · ${m.personaName}(${m.personaRole})]\n${m.content}`;
+        const tag = m.debateRound
+          ? `토론 ${m.debateRound}라운드${m.isConclusion ? ' · 최종 합의 결론' : ''}`
+          : m.isFollowup
+            ? '추가 응답'
+            : `턴 ${m.turn}`;
+        return `[${tag} · ${m.personaName}(${m.personaRole})]\n${cleanBody}`;
       })
       .join('\n\n---\n\n');
   }
@@ -2233,6 +2306,160 @@
       : `총괄님 지시(**"${snippet}"**) 확인했습니다. 팀장 권한으로 즉시 실행 방향에 반영하겠습니다.\n- 관련 외부 전문가 카드의 지시서 업데이트가 필요하시면 하단 **[지시서 재배포]** 버튼을 눌러 주세요. 이미 입력하신 결과물·메모는 덮어쓰지 않고 안전하게 유지됩니다.`;
   }
 
+  function buildDebateRoundPrompt({ mission, personaId, round, maxRounds, focus, history }) {
+    const transcript = buildTranscriptText(history);
+    const isFinalRound = round >= maxRounds;
+    const focusBlock = focus
+      ? `\n[직전 라운드 팀장이 지정한 핵심 쟁점]\n- ${focus}`
+      : '';
+
+    let roleDirective = '';
+
+    if (personaId === 'planner') {
+      if (round === 1) {
+        roleDirective = [
+          `[현재 단계: 자율 토론 ${round}/${maxRounds}라운드 · 기획자(Planner)]`,
+          '- 방금 "나 (총괄)" 사용자가 제시한 의견(첨부 이미지가 있다면 이미지 내용 포함)을 최우선 반영해 **구체적인 실행안 또는 비교 가능한 옵션 1~2가지**를 바로 제시하세요.',
+          '- 추상적인 원론, 의례적 인사말, 단순 요약은 금지하고 실제 적용할 구조·범위·우선순위를 명확히 적으세요.',
+          '- 200~340자 내외로 간결하고 밀도 있게 작성하세요.'
+        ].join('\n');
+      } else {
+        roleDirective = [
+          `[현재 단계: 자율 토론 ${round}/${maxRounds}라운드 · 기획자(Planner)]`,
+          '- 직전 라운드에서 **검수자가 지적한 항목**과 **팀장이 지정한 핵심 쟁점**에 대해 항목별로 직접 답변하세요.',
+          '- 반드시 **(1) 수용·보완할 부분**과 **(2) 반박하거나 현실적으로 절충할 대안**을 구분해 명확히 제시하세요.',
+          '- 직전 발언을 단순 반복하거나 근거 없이 무조건 동의하지 마세요.',
+          '- 220~360자 내외로 간결하고 날카롭게 작성하세요.'
+        ].join('\n');
+      }
+    } else if (personaId === 'reviewer') {
+      if (round === 1) {
+        roleDirective = [
+          `[현재 단계: 자율 토론 ${round}/${maxRounds}라운드 · 검수자(Reviewer)]`,
+          '- 방금 기획자가 제시한 실행안의 **현실적 허점·리스크·빠진 조건 중 가장 치명적인 1~2가지만** 날카롭게 지적하세요.',
+          '- 빈말 칭찬("좋은 아이디어입니다" 등)을 금지하고, 바로 검증·수정해야 할 구체적 문제와 최소 보완 기준을 짚으세요.',
+          '- 180~300자 내외로 간결하게 작성하세요.'
+        ].join('\n');
+      } else {
+        roleDirective = [
+          `[현재 단계: 자율 토론 ${round}/${maxRounds}라운드 · 검수자(Reviewer)]`,
+          '- 기획자의 방금 수정안/절충안으로 **직전 라운드에서 지적한 허점이 실제로 해소됐는지 명확히 판정**하세요.',
+          '- 해결된 항목은 짧게 인정하되, 아직 미해결된 핵심 쟁점이나 수정안으로 인해 새로 생긴 부작용이 있다면 구체적으로 짚어주세요.',
+          '- 단순 반복 지적이나 억지 반박은 금지하고, 실질적 실행 가능성 기준으로 180~300자 내외로 답변하세요.'
+        ].join('\n');
+      }
+    } else {
+      // Team Lead: Moderator & Consensus Judge
+      const concludeFormat = [
+        '합의 결론을 내릴 때는 반드시 아래 4개 소제목 구조로 깔끔하게 정리하세요:',
+        '### 핵심 방향',
+        '- (1~2줄 요약)',
+        '### 확정 사항',
+        '- (구체적으로 합의된 실행 조건 2~3개)',
+        '### 보류·주의 사항',
+        '- (리스크 관리 또는 추후 확인 항목 1~2개)',
+        '### 바로 실행할 다음 액션',
+        '- (지금 즉시 실행하거나 외부 전문가 5곳에 재배포할 핵심 포인트 2~3개)'
+      ].join('\n');
+
+      if (isFinalRound) {
+        roleDirective = [
+          `[현재 단계: 자율 토론 마지막 ${round}/${maxRounds}라운드 · 팀장(Team Lead) — 최종 합의 결론]`,
+          '- 이번 라운드가 마지막 라운드입니다. 지금까지의 기획자·검수자 티키타카와 총괄 의견을 종합해 최종 합의 결론을 확정하세요.',
+          concludeFormat,
+          '',
+          '[필수 제어 태그 규칙]',
+          '- 답변 본문이 모두 끝난 맨 마지막 줄에만 정확히 아래 태그 1줄을 출력하세요 (태그 외 설명 금지):',
+          '[[STATUS:CONCLUDE]]'
+        ].join('\n');
+      } else {
+        roleDirective = [
+          `[현재 단계: 자율 토론 ${round}/${maxRounds}라운드 · 팀장(Team Lead) — 판정 및 사회자]`,
+          '- 지금까지의 논의를 정리하고, 아직 좁혀야 할 **실질적 미해결 쟁점**이 남았는지 아니면 이미 실행 가능한 **합의에 도달**했는지 판정하세요.',
+          '- **계속 토론이 필요한 경우**: 현재까지 정리된 합의점과 남은 핵심 충돌 지점 1가지를 짧게 정리한 뒤, 맨 마지막 2줄에만 아래 제어 태그를 출력하세요:',
+          '[[STATUS:CONTINUE]]',
+          '[[NEXT_FOCUS: 다음 라운드에서 기획자와 검수자가 좁혀야 할 핵심 쟁점 1줄]]',
+          '',
+          '- **합의에 도달한 경우**: 아래 4개 소제목 구조로 최종 합의 결론을 정리한 뒤, 맨 마지막 1줄에만 `[[STATUS:CONCLUDE]]`를 출력하세요.',
+          concludeFormat
+        ].join('\n');
+      }
+    }
+
+    return [
+      `[오늘의 미션]\n${mission || '(채팅 기반 자유 논의)'}`,
+      `\n[지금까지의 전체 회의록 (총괄 발언 및 직전 라운드 포함)]\n${transcript}`,
+      focusBlock,
+      `\n${roleDirective}`
+    ].filter(Boolean).join('\n');
+  }
+
+  function buildDemoDebateReply({ personaId, userText, round, maxRounds, focus }) {
+    const snippet = userText.length > 52 ? `${userText.slice(0, 52)}…` : userText;
+    const isFinalRound = round >= maxRounds;
+
+    if (personaId === 'planner') {
+      if (round === 1) {
+        return [
+          `총괄님 의견(**"${snippet}"**)을 기준으로 2가지 실행 옵션을 구체화했습니다.`,
+          '- **옵션 A (집중 실행)**: 핵심 타겟 1곳에 메시지와 예산을 집중하고, 오늘 안에 1차 결과물·배포까지 완료',
+          '- **옵션 B (단계 검증)**: 소규모 사전 테스트(24시간) 후 반응 데이터를 보고 본 확산 진행',
+          '- 우선 **옵션 A**를 기본안으로 잡고, 외부 전문가(클로드·뮤즈·안티그래비티) 작업을 병렬 배치하는 구성을 제안합니다.'
+        ].join('\n');
+      }
+      return [
+        `직전 라운드 검수자 지적과 핵심 쟁점(**${focus || '범위·리스크 조정'}**)에 항목별로 답하겠습니다.`,
+        '- **수용할 부분**: 사전 확인 없이 바로 전면 발행하면 수정 비용이 커진다는 지적은 수용합니다. 필수 팩트 체크(일정·수량·링크)를 선행 게이트로 넣겠습니다.',
+        '- **절충 대안**: 전면 지연 대신 **핵심 1종만 선공개(MVP) + 2차 확산 분리** 방식으로 속도 손실 없이 리스크를 차단하겠습니다.'
+      ].join('\n');
+    }
+
+    if (personaId === 'reviewer') {
+      if (round === 1) {
+        return [
+          '옵션 A는 속도가 빠르지만, 바로 실행하기 전에 **2가지 허점**이 명확합니다.',
+          '1. **검증 없는 동시 착수 리스크**: 핵심 조건(일정·비용·연동 링크)이 확정되지 않은 상태에서 콘텐츠와 개발을 동시에 돌리면 재작업이 발생합니다.',
+          '2. **범위 과다**: 하루 일정 안에 모든 채널과 개발 항목을 한 번에 묶으면 품질이 떨어집니다. 우선순위 컷오프 기준이 필요합니다.'
+        ].join('\n');
+      }
+      return [
+        '기획자의 수정안을 검토했습니다.',
+        '- **해소 판정**: 필수 팩트 체크 선행 게이트와 **핵심 1종 선공개(MVP)** 절충안으로 재작업 리스크와 범위 과다 문제는 실질적으로 해소되었습니다.',
+        round < maxRounds && maxRounds >= 4 && round === 2
+          ? '- **남은 쟁점 1가지**: 선공개 직후 성과를 판단할 구체적 기준(전환/클릭 또는 확인 체크리스트)을 1줄로 못 박아야 다음 액션이 흔들리지 않습니다.'
+          : '- **추가 부작용 없음**: 지금 범위라면 오늘 안에 품질 저하 없이 실행 가능하다고 판정합니다.'
+      ].join('\n');
+    }
+
+    // Team Lead (Demo)
+    const shouldContinue = !isFinalRound && (round === 1 || (maxRounds >= 4 && round === 2));
+    if (shouldContinue) {
+      const nextFocus =
+        round === 1
+          ? '속도(당일 실행)와 리스크(사전 검증·범위 축소) 사이의 현실적 절충안 확정'
+          : '선공개(MVP) 직후 2차 확산 여부를 판단할 1줄 성공 기준 합의';
+      return [
+        `${round}라운드 논의를 정리합니다. 방향성은 맞지만, 아직 **${nextFocus}** 부분에서 양측 의견 차이를 좁혀야 합니다.`,
+        '다음 라운드에서 기획자는 수용/절충안을, 검수자는 해소 여부를 명확히 판정해 주세요.',
+        '[[STATUS:CONTINUE]]',
+        `[[NEXT_FOCUS: ${nextFocus}]]`
+      ].join('\n');
+    }
+
+    return [
+      '### 핵심 방향',
+      `- 총괄님 의견("${snippet}")을 중심으로 **선행 검증 → 핵심 1종 선공개(MVP) → 2차 확산** 단계 실행으로 최종 합의했습니다.`,
+      '### 확정 사항',
+      '- 선행 팩트 체크(일정·조건·링크) 완료 후 콘텐츠·개발 산출물 동시 확정',
+      '- 1차 범위는 전환 효과가 가장 높은 핵심 채널/기능 1종에 집중',
+      '### 보류·주의 사항',
+      '- 부가 채널 확장과 추가 기능은 1차 반응 확인 후 2차 라운드로 이관',
+      '### 바로 실행할 다음 액션',
+      '- 아래 **[이 결론으로 지시서 재배포]** 버튼을 눌러 외부 전문가 5곳 지시서에 합의안을 반영하세요 (기존 입력 결과·메모 유지).',
+      '[[STATUS:CONCLUDE]]'
+    ].join('\n');
+  }
+
   /* ------------------------------------------------------------------------
      Demo Simulation Flow (Allows instant testing without API key)
      ------------------------------------------------------------------------ */
@@ -2462,8 +2689,13 @@
     el.chatInput.value = '';
     autoResizeChatInput();
 
-    const speakers = target === 'all' ? ['planner', 'reviewer', 'lead'] : [target];
     const sessionImages = collectSessionImages();
+    const isDebateAll = target === 'all';
+    const maxRounds = isDebateAll
+      ? ([1, 2, 4].includes(Number(el.debateDepthSelect?.value || selectedDebateDepth))
+          ? Number(el.debateDepthSelect?.value || selectedDebateDepth)
+          : 2)
+      : 1;
 
     isRunningMeeting = true;
     meetingAbortController = new AbortController();
@@ -2472,30 +2704,23 @@
 
     let wasAborted = false;
     try {
-      for (let i = 0; i < speakers.length; i++) {
-        const personaId = speakers[i];
+      if (!isDebateAll) {
+        // Single-persona targeted reply (@기획자 / @검수자 / @팀장) — unchanged 1-call flow
+        const personaId = target;
         const persona = PERSONAS[personaId];
-        const stageText =
-          target === 'all'
-            ? `총괄 의견을 반영해 추가 토론 중 (${i + 1}/${speakers.length})…`
-            : '총괄 의견에 대해 답변 작성 중…';
 
-        setSpeakingState(personaId, stageText);
-        updateMeetingProgress(
-          i,
-          speakers.length,
-          `${persona.name} 응답 중 (${i + 1}/${speakers.length})`
-        );
+        setSpeakingState(personaId, '총괄 의견에 대해 답변 작성 중…');
+        updateMeetingProgress(0, 1, `${persona.name} 응답 중 (1/1)`);
 
-        let replyText;
+        let rawReply;
         if (useDemo) {
           await sleep(600, meetingAbortController.signal);
           const demoPromptContext = attachedImages.length
             ? `${displayContent} (첨부 이미지 ${attachedImages.length}장 분석 포함)`
             : displayContent;
-          replyText = buildDemoFollowupReply({ personaId, userText: demoPromptContext, target });
+          rawReply = buildDemoFollowupReply({ personaId, userText: demoPromptContext, target });
         } else {
-          replyText = await callGemini({
+          rawReply = await callGemini({
             systemInstruction: persona.systemPrompt,
             userPrompt: buildFollowupPrompt({
               mission: project.mission,
@@ -2514,24 +2739,144 @@
           personaId,
           personaName: persona.name,
           personaRole: persona.role,
-          content: replyText,
+          content: stripDebateControlTags(rawReply),
           timestamp: new Date().toISOString()
         };
 
         project.messages.push(aiMsg);
         saveProject();
         appendMessageToFeed(aiMsg);
-      }
 
-      clearSpeakingState();
-      updateMeetingProgress(speakers.length, speakers.length, '추가 응답 완료');
-      updateMeetingStatusBadge(target === 'all' ? '추가 토론 완료' : `${PERSONAS[target].name} 응답 완료`, 'pill--done');
+        clearSpeakingState();
+        updateMeetingProgress(1, 1, '응답 완료');
+        updateMeetingStatusBadge(`${persona.name} 응답 완료`, 'pill--done');
+      } else {
+        // Multi-round autonomous debate (Planner -> Reviewer -> Team Lead until CONCLUDE or maxRounds)
+        const roundSpeakers = ['planner', 'reviewer', 'lead'];
+        const totalMaxSteps = maxRounds * roundSpeakers.length;
+        let currentFocus = '';
+        let completedRounds = 0;
+        let concluded = false;
+        let apiCallCount = 0;
+
+        for (let round = 1; round <= maxRounds; round++) {
+          let roundDecision = null;
+
+          for (let sIdx = 0; sIdx < roundSpeakers.length; sIdx++) {
+            const personaId = roundSpeakers[sIdx];
+            const persona = PERSONAS[personaId];
+            const stepNum = (round - 1) * roundSpeakers.length + sIdx;
+
+            // Gentle 1000ms pacing between consecutive real API calls to prevent free-tier 429 bursts
+            if (!useDemo && apiCallCount > 0) {
+              await sleep(1000, meetingAbortController.signal);
+            }
+
+            const statusLabel = `토론 ${round}/${maxRounds}라운드 · ${persona.name} 발언 중...`;
+            const stageHint =
+              personaId === 'planner'
+                ? round === 1
+                  ? '실행안·옵션 구체화 중…'
+                  : '지적 사항 수용·절충 대안 정리 중…'
+                : personaId === 'reviewer'
+                  ? round === 1
+                    ? '현실적 허점·리스크 점검 중…'
+                    : '수정안 해소 여부 판정 중…'
+                  : round >= maxRounds
+                    ? '최종 합의 결론 정리 중…'
+                    : '쟁점 정리 및 합의 여부 판정 중…';
+
+            setSpeakingState(personaId, `토론 ${round}/${maxRounds}라운드 · ${stageHint}`);
+            updateMeetingProgress(stepNum, totalMaxSteps, statusLabel);
+
+            let rawReply;
+            if (useDemo) {
+              await sleep(550, meetingAbortController.signal);
+              const demoPromptContext = attachedImages.length
+                ? `${displayContent} (첨부 이미지 ${attachedImages.length}장 분석 포함)`
+                : displayContent;
+              rawReply = buildDemoDebateReply({
+                personaId,
+                userText: demoPromptContext,
+                round,
+                maxRounds,
+                focus: currentFocus
+              });
+            } else {
+              rawReply = await callGemini({
+                systemInstruction: persona.systemPrompt,
+                userPrompt: buildDebateRoundPrompt({
+                  mission: project.mission,
+                  personaId,
+                  round,
+                  maxRounds,
+                  focus: currentFocus,
+                  history: project.messages
+                }),
+                images: sessionImages,
+                temperature: personaId === 'lead' ? 0.5 : 0.72,
+                signal: meetingAbortController.signal
+              });
+            }
+
+            apiCallCount++;
+
+            let cleanContent;
+            let isConclusion = false;
+
+            if (personaId === 'lead') {
+              roundDecision = parseLeadDebateControl(rawReply, { round, maxRounds });
+              cleanContent = roundDecision.cleanText;
+              isConclusion = roundDecision.status === 'CONCLUDE';
+            } else {
+              cleanContent = stripDebateControlTags(rawReply);
+            }
+
+            const aiMsg = {
+              isFollowup: true,
+              personaId,
+              personaName: persona.name,
+              personaRole: persona.role,
+              content: cleanContent,
+              debateRound: round,
+              debateMaxRounds: maxRounds,
+              timestamp: new Date().toISOString()
+            };
+
+            if (personaId === 'planner' && round >= 2 && currentFocus) {
+              aiMsg.debateFocus = currentFocus;
+            }
+            if (isConclusion) {
+              aiMsg.isConclusion = true;
+            }
+
+            project.messages.push(aiMsg);
+            // Existing projectId Upsert + hasMeaningfulContent guard (never adds duplicate history item)
+            saveProject();
+            appendMessageToFeed(aiMsg);
+          }
+
+          completedRounds = round;
+          if (!roundDecision || roundDecision.status === 'CONCLUDE' || round >= maxRounds) {
+            concluded = true;
+            break;
+          }
+          currentFocus = roundDecision.nextFocus;
+        }
+
+        clearSpeakingState();
+        updateMeetingProgress(totalMaxSteps, totalMaxSteps, `합의 완료 (${completedRounds}R)`);
+        updateMeetingStatusBadge(
+          concluded ? `합의 결론 (${completedRounds}R)` : `토론 완료 (${completedRounds}R)`,
+          'pill--done'
+        );
+      }
     } catch (err) {
       clearSpeakingState();
       if (err.name === 'AbortError') {
         wasAborted = true;
         updateMeetingStatusBadge('중단됨 · 입력 가능', 'pill--neutral');
-        showToast('응답을 중단했습니다. 이어서 의견을 입력하거나 지시서를 재배포할 수 있습니다.', 'info', 4000);
+        showToast('토론을 중단했습니다. 지금까지의 대화는 안전하게 유지되며 이어서 입력하거나 지시서를 재배포할 수 있습니다.', 'info', 4200);
       } else {
         updateMeetingStatusBadge('오류 발생', 'pill--neutral');
         showToast(err.message || 'AI 응답 생성 중 오류가 발생했습니다.', 'error', 5500);
@@ -2618,9 +2963,20 @@
     if (el.chatInput) el.chatInput.disabled = isRunningMeeting;
     if (el.chatSendBtn) el.chatSendBtn.disabled = isRunningMeeting;
     if (el.chatAttachBtn) el.chatAttachBtn.disabled = isRunningMeeting;
+    if (el.debateDepthWrap) {
+      el.debateDepthWrap.classList.toggle('hidden', selectedChatTarget !== 'all');
+    }
+    if (el.debateDepthSelect) {
+      el.debateDepthSelect.disabled = isRunningMeeting;
+    }
     el.chatTargetChips.forEach((chip) => {
       chip.disabled = isRunningMeeting;
     });
+    if (el.meetingMessages) {
+      el.meetingMessages.querySelectorAll('.conclusion-redispatch-btn').forEach((btn) => {
+        btn.disabled = isRunningMeeting || !hasMessages;
+      });
+    }
   }
 
   function updateRunningControls(running) {
@@ -2941,6 +3297,27 @@
       el.meetingMessages.appendChild(createMissionBannerElement());
     }
 
+    // UI-only round divider for multi-round autonomous debate (never persisted as a separate message)
+    if (msg.personaId === 'planner' && Number(msg.debateRound) >= 2) {
+      const divider = document.createElement('div');
+      divider.className = 'debate-round-divider';
+      divider.setAttribute('role', 'separator');
+
+      const line = document.createElement('div');
+      line.className = 'debate-round-divider__line';
+      line.textContent = `── ${msg.debateRound}라운드 ──`;
+      divider.appendChild(line);
+
+      if (msg.debateFocus && msg.debateFocus.trim()) {
+        const focusEl = document.createElement('div');
+        focusEl.className = 'debate-round-divider__focus';
+        focusEl.textContent = `쟁점: ${msg.debateFocus.trim()}`;
+        divider.appendChild(focusEl);
+      }
+
+      el.meetingMessages.appendChild(divider);
+    }
+
     const card = document.createElement('article');
 
     if (msg.role === 'user' || msg.personaId === 'user') {
@@ -2971,27 +3348,55 @@
       }
     } else {
       const persona = PERSONAS[msg.personaId] || PERSONAS.planner;
-      const metaLabel = msg.isFollowup
-        ? `추가 응답 · ${formatTime(msg.timestamp)}`
-        : `턴 ${msg.turn}/${msg.totalTurns} · ${formatTime(msg.timestamp)}`;
+      const isConclusion = Boolean(msg.isConclusion) && persona.id === 'lead';
+      const metaLabel = msg.debateRound
+        ? `${msg.debateRound}${msg.debateMaxRounds ? `/${msg.debateMaxRounds}` : ''}R · ${formatTime(msg.timestamp)}`
+        : msg.isFollowup
+          ? `추가 응답 · ${formatTime(msg.timestamp)}`
+          : `턴 ${msg.turn}/${msg.totalTurns} · ${formatTime(msg.timestamp)}`;
 
-      card.className = 'msg-card';
+      card.className = isConclusion ? 'msg-card msg-card--conclusion' : 'msg-card';
       card.innerHTML = `
         <div class="msg-avatar msg-avatar--${persona.id}" aria-hidden="true">
           <i data-lucide="${persona.icon}"></i>
         </div>
-        <div class="msg-bubble">
+        <div class="msg-bubble${isConclusion ? ' msg-bubble--conclusion' : ''}">
           <div class="msg-bubble__header">
             <div class="msg-bubble__who">
               <span class="msg-bubble__name msg-bubble__name--${persona.id}">${persona.name}</span>
               <span class="msg-bubble__role">${persona.role}</span>
+              ${isConclusion ? '<span class="conclusion-badge">최종 합의 결론</span>' : ''}
             </div>
             <span class="msg-bubble__turn">${metaLabel}</span>
           </div>
           <div class="msg-bubble__content"></div>
         </div>
       `;
-      card.querySelector('.msg-bubble__content').innerHTML = renderMarkdownSafe(msg.content);
+      card.querySelector('.msg-bubble__content').innerHTML = renderMarkdownSafe(
+        stripDebateControlTags(msg.content)
+      );
+
+      if (isConclusion) {
+        const footer = document.createElement('div');
+        footer.className = 'msg-bubble__footer';
+
+        const hint = document.createElement('span');
+        hint.className = 'msg-bubble__footer-hint';
+        hint.textContent = '결론을 확인한 뒤 필요 시 외부 카드에 반영하세요 (기존 결과·메모 유지)';
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn--surface btn--xs conclusion-redispatch-btn';
+        btn.disabled = isRunningMeeting;
+        btn.innerHTML = '<i data-lucide="refresh-cw"></i><span>이 결론으로 지시서 재배포</span>';
+        btn.addEventListener('click', () => {
+          redispatchExternalExperts();
+        });
+
+        footer.appendChild(hint);
+        footer.appendChild(btn);
+        card.querySelector('.msg-bubble').appendChild(footer);
+      }
     }
 
     el.meetingMessages.appendChild(card);
@@ -3373,7 +3778,7 @@
       });
     });
 
-    // Meeting Room Director Chat: Target Chips
+    // Meeting Room Director Chat: Target Chips & Debate Depth Selector
     el.chatTargetChips.forEach((chip) => {
       chip.addEventListener('click', () => {
         if (isRunningMeeting) return;
@@ -3383,9 +3788,17 @@
           c.classList.toggle('is-active', active);
           c.setAttribute('aria-checked', String(active));
         });
+        updateComposerControls();
         el.chatInput.focus();
       });
     });
+
+    if (el.debateDepthSelect) {
+      el.debateDepthSelect.addEventListener('change', () => {
+        const val = Number(el.debateDepthSelect.value);
+        selectedDebateDepth = [1, 2, 4].includes(val) ? val : 2;
+      });
+    }
 
     // Meeting Room Director Chat: Form Submit, Paste, Attach & Enter/Shift+Enter
     if (el.chatForm && el.chatInput) {
